@@ -62,7 +62,7 @@ pub(super) struct Reader<'a, 'p> {
     stop: Stop,
     manifests: usize,
     manifest_bytes: u64,
-    movie_bytes: u64,
+    remaining_movie_bytes: u64,
     digest: Sha256,
 }
 
@@ -74,7 +74,7 @@ impl<'a, 'p> Reader<'a, 'p> {
             stop,
             manifests: 0,
             manifest_bytes: 0,
-            movie_bytes: 0,
+            remaining_movie_bytes: MAX_TOTAL_MOVIE_BYTES,
             digest,
         }
     }
@@ -138,6 +138,41 @@ impl<'a, 'p> Reader<'a, 'p> {
         }
     }
 
+    // Compare resource roles using the same document-relative resolution as the reader.
+    // Keep identifiers fixed-size even for a playlist with long repeated parent paths.
+    pub(super) fn reference_id(
+        parent: &Location,
+        bases: &[String],
+        reference: &str,
+    ) -> Option<[u8; 32]> {
+        Some(Sha256::digest(Self::reference_key(parent, bases, reference)?).into())
+    }
+
+    pub(super) fn reference_key(
+        parent: &Location,
+        bases: &[String],
+        reference: &str,
+    ) -> Option<String> {
+        let location = Self::resolve(parent, bases, reference).ok()?;
+        match location {
+            Location::Local(path) => {
+                #[cfg(any(windows, target_os = "macos"))]
+                let path = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
+                Some(format!(
+                    "file:{}",
+                    pyurl::quote_from_bytes(path.as_os_str().as_encoded_bytes())
+                ))
+            }
+            Location::Remote(url) => {
+                let parts = pyurl::urlsplit(&url, "").ok()?;
+                let origin = source::origin(&url).ok()?;
+                let path = pyurl::unquote_bytes(parts.path.as_bytes());
+                let path = pyurl::quote_from_bytes(if path.is_empty() { b"/" } else { &path });
+                Some(format!("{origin}{path}?{}", parts.query))
+            }
+        }
+    }
+
     pub(super) fn manifest(
         &mut self,
         location: &Location,
@@ -152,24 +187,24 @@ impl<'a, 'p> Reader<'a, 'p> {
             (Source::Local(local), Location::Local(path)) => {
                 let mut file = local.open(path)?;
                 let mut bytes = Vec::new();
-                (&mut file)
-                    .take(64.min(budget))
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| UNREADABLE)?;
+                let prefix = (&mut file).take(64.min(budget)).read_to_end(&mut bytes);
+                let count = bytes.len() as u64;
+                self.manifest_bytes += count;
+                prefix.map_err(|_| UNREADABLE)?;
                 if !matches!(
                     inspection::format_hint(&bytes),
                     Some(InputFormat::Dash | InputFormat::Hls)
                 ) {
                     return Err(ConversionError("drm-diagnostics-manifest-required"));
                 }
-                let count = bytes.len() as u64;
-                file.take(budget - count + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| UNREADABLE)?;
+                let remainder = file.take(budget - count + 1).read_to_end(&mut bytes);
+                self.manifest_bytes += bytes.len() as u64 - count;
+                remainder.map_err(|_| UNREADABLE)?;
                 (bytes, location.clone())
             }
             (Source::Remote(remote), Location::Remote(url)) => {
                 let (bytes, effective) = remote.diagnostic_manifest(url)?;
+                self.manifest_bytes += bytes.len() as u64;
                 (bytes, Location::Remote(effective))
             }
             _ => return Err(INVALID),
@@ -177,7 +212,6 @@ impl<'a, 'p> Reader<'a, 'p> {
         if bytes.len() as u64 > budget {
             return Err(LIMIT);
         }
-        self.manifest_bytes += bytes.len() as u64;
         self.record(b'M', &bytes);
         Ok((bytes, effective))
     }
@@ -188,20 +222,27 @@ impl<'a, 'p> Reader<'a, 'p> {
         range: Option<(u64, u64)>,
     ) -> Result<Inspection, ConversionError> {
         self.check_cancelled()?;
-        let budget = (MAX_TOTAL_MOVIE_BYTES - self.movie_bytes).min(MAX_MOVIE_BYTES);
         let bytes = match (&mut self.source, location) {
-            (Source::Local(local), Location::Local(path)) => {
-                inspection::movie_bytes(local.open(path)?, range, budget, 128)
-                    .map_err(|error| ConversionError(error.0))?
-            }
+            (Source::Local(local), Location::Local(path)) => inspection::drm_initialization_bytes(
+                local.open(path)?,
+                range,
+                &mut self.remaining_movie_bytes,
+                128,
+            )
+            .map_err(|error| ConversionError(error.0))?,
             (Source::Remote(remote), Location::Remote(url)) => {
-                remote.diagnostic_movie(url, range, budget)?
+                let bytes = remote.diagnostic_movie(
+                    url,
+                    range,
+                    self.remaining_movie_bytes.min(MAX_MOVIE_BYTES),
+                )?;
+                self.remaining_movie_bytes -= bytes.len() as u64;
+                bytes
             }
             _ => return Err(INVALID),
         };
-        self.movie_bytes += bytes.len() as u64;
-        let value =
-            inspection::inspect_mp4_metadata(&bytes).map_err(|error| ConversionError(error.0))?;
+        let value = inspection::inspect_drm_initialization(&bytes)
+            .map_err(|error| ConversionError(error.0))?;
         self.record(b'I', &bytes);
         Ok(value)
     }
@@ -247,7 +288,7 @@ fn resolve_local<'a>(
     let relative = url.strip_prefix(LOCAL_BASE).ok_or(INVALID)?;
     let mut path = PathBuf::new();
     for part in relative.split('/') {
-        let name = pyurl::unquote(part);
+        let name = String::from_utf8(pyurl::unquote_bytes(part.as_bytes())).map_err(|_| INVALID)?;
         if matches!(name.as_str(), "" | "." | "..")
             || name.contains(['/', '\\', ':'])
             || name.chars().any(char::is_control)

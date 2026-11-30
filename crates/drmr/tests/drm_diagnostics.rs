@@ -2,6 +2,8 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 const KID: &str = "00010203-0405-0607-0809-0a0b0c0d0e0f";
+const AUDIO_KID: &str = "30313233-3435-3637-3839-3a3b3c3d3e3f";
+const WIDEVINE: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
 
 fn drmr(args: &[&str], input: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_drmr"))
@@ -79,15 +81,22 @@ fn analyze_normalizes_an_explicit_playready_guid_file_without_tools() {
     assert_eq!(result["key_ids"][0], KID);
 }
 
-fn expectation(format: &str, id: &str, kid: &str, declared_systems: &[&str]) -> serde_json::Value {
+fn expectation(
+    format: &str,
+    id: &str,
+    role: &str,
+    scheme: &str,
+    default_kid: &str,
+    declared_systems: &[&str],
+) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1,
         "format": format,
         "tracks": [{
             "id": id,
-            "kind": "video",
-            "scheme": "cenc",
-            "default_kid": kid,
+            "kind": role,
+            "scheme": scheme,
+            "default_kid": default_kid,
             "declared_system_ids": declared_systems,
             "initialization_system_ids": []
         }]
@@ -155,7 +164,7 @@ fn ci_rejects_drift_and_accepts_an_explicit_expected_key_rotation() {
     let expect = root.path().join("expect.json");
     std::fs::write(
         &expect,
-        expectation("dash", "dash-0000", new_kid, &[]).to_string(),
+        expectation("dash", "dash-0000", "video", "cenc", new_kid, &[]).to_string(),
     )
     .unwrap();
     let names = [&names[..], &["--expect", expect.to_str().unwrap()]].concat();
@@ -172,23 +181,22 @@ fn ci_rejects_drift_and_accepts_an_explicit_expected_key_rotation() {
 
 #[test]
 fn hls_expectation_checks_default_kid_without_fabricating_a_declaration() {
-    const WIDEVINE: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
     let root = drmr_core::native::private_tempdir().unwrap();
     let manifest = root.path().join("media.m3u8");
     std::fs::write(
         root.path().join("init.mp4"),
-        include_bytes!("fixtures/bbb/cenc-iv8.mp4"),
+        include_bytes!("fixtures/bbb/cbcs-audio.mp4"),
     )
     .unwrap();
-    // The diagnostic can uniquely select video in a multivariant playlist.
+    // The role is inferred from a single initializer when CODECS is omitted.
     let master = root.path().join("master.m3u8");
     std::fs::write(
         &master,
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS=\"avc1.640015\"\nmedia.m3u8\n",
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nmedia.m3u8\n",
     )
     .unwrap();
     std::fs::write(&manifest, format!(
-        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,KEYFORMAT=\"urn:uuid:{WIDEVINE}\",URI=\"https://license.example.invalid/private-license\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nmissing.m4s\n#EXT-X-ENDLIST\n"
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"urn:uuid:{WIDEVINE}\",URI=\"https://license.example.invalid/private-license\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nmissing.m4s\n#EXT-X-ENDLIST\n"
     )).unwrap();
     let output = drmr(
         &["verify", "--drm-only", "--json", "--suggest-config"],
@@ -198,12 +206,17 @@ fn hls_expectation_checks_default_kid_without_fabricating_a_declaration() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(result["status"], "incomplete");
     let id = result["tracks"][0]["id"].as_str().unwrap();
+    assert_eq!(result["tracks"][0]["kind"], "audio");
     assert_eq!(result["tracks"][0]["key_id_check"], "unchecked");
     assert_eq!(result["configuration_guidance"]["status"], "available");
     assert!(!result.to_string().contains("private-license"));
 
     let path = root.path().join("expect.json");
-    std::fs::write(&path, expectation("hls", id, KID, &[WIDEVINE]).to_string()).unwrap();
+    std::fs::write(
+        &path,
+        expectation("hls", id, "audio", "cbcs", AUDIO_KID, &[WIDEVINE]).to_string(),
+    )
+    .unwrap();
     let output = drmr(
         &[
             "verify",
@@ -218,6 +231,79 @@ fn hls_expectation_checks_default_kid_without_fabricating_a_declaration() {
     assert!(output.status.success(), "{result}");
     assert_eq!(result["expectation"]["status"], "match");
     assert_eq!(result["tracks"][0]["key_id_check"], "unchecked");
+}
+
+#[test]
+fn explicit_hls_expectation_refuses_a_conflicting_or_invalid_declared_key_id() {
+    let root = drmr_core::native::private_tempdir().unwrap();
+    let manifest = root.path().join("media.m3u8");
+    std::fs::write(
+        root.path().join("init.mp4"),
+        include_bytes!("fixtures/bbb/cbcs-audio.mp4"),
+    )
+    .unwrap();
+    let expect = root.path().join("expect.json");
+    std::fs::write(
+        &expect,
+        expectation("hls", "hls-init-1", "audio", "cbcs", AUDIO_KID, &[WIDEVINE]).to_string(),
+    )
+    .unwrap();
+    let key = format!(
+        r#"#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT="urn:uuid:{WIDEVINE}",URI="key-not-requested""#
+    );
+    for (later, finding) in [
+        (KID, "hls-key-id-conflict"),
+        ("invalid", "hls-key-id-invalid"),
+    ] {
+        std::fs::write(&manifest, format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n{key},KEYID={AUDIO_KID}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nseg1.m4s\n{key},KEYID={later}\n#EXTINF:2,\nseg2.m4s\n#EXT-X-ENDLIST\n"
+        )).unwrap();
+        let output = drmr(
+            &[
+                "verify",
+                "--drm-only",
+                "--json",
+                "--expect",
+                expect.to_str().unwrap(),
+            ],
+            &manifest,
+        );
+        let result = report(&output);
+        assert_eq!(output.status.code(), Some(1), "{result}");
+        assert_eq!(result["status"], "incomplete");
+        assert_eq!(
+            result["tracks"][0]["findings"],
+            serde_json::json!([finding])
+        );
+        assert_eq!(
+            result["tracks"][0]["initialization"]["key_ids"][0],
+            AUDIO_KID
+        );
+    }
+}
+
+#[test]
+fn hls_does_not_select_one_track_from_a_muxed_initializer() {
+    let root = drmr_core::native::private_tempdir().unwrap();
+    let master = root.path().join("master.m3u8");
+    let manifest = root.path().join("media.m3u8");
+    std::fs::write(
+        root.path().join("init.mp4"),
+        include_bytes!("fixtures/bbb/cenc-iv8.mp4"),
+    )
+    .unwrap();
+    std::fs::write(&master, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000,CODECS=\"avc1.640015,mp4a.40.2\"\nmedia.m3u8\n").unwrap();
+    std::fs::write(&manifest, format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"not-read\",KEYID={KID}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nmissing.m4s\n#EXT-X-ENDLIST\n"
+    )).unwrap();
+    let output = drmr(&["verify", "--drm-only", "--json"], &master);
+    let result = report(&output);
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert_eq!(result["status"], "incomplete");
+    assert_eq!(
+        result["tracks"][0]["findings"][0],
+        "initialization-track-ambiguous"
+    );
 }
 
 #[test]
@@ -283,4 +369,27 @@ fn local_diagnostics_refuse_initialization_paths_outside_the_manifest_root() {
     let output = drmr(&["verify", "--drm-only", "--json"], &manifest);
     assert_eq!(output.status.code(), Some(1));
     assert!(report(&output)["tracks"][0]["initialization"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_diagnostics_do_not_replace_invalid_utf8_in_a_reference() {
+    let root = drmr_core::native::private_tempdir().unwrap();
+    let manifest = root.path().join("source.mpd");
+    std::fs::write(
+        root.path().join("init\u{fffd}.mp4"),
+        include_bytes!("fixtures/bbb/cenc-iv8.mp4"),
+    )
+    .unwrap();
+    dash(&manifest, KID);
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("init.mp4", "init%FF.mp4")).unwrap();
+    let output = drmr(&["verify", "--drm-only", "--json"], &manifest);
+    assert_eq!(output.status.code(), Some(1));
+    let result = report(&output);
+    assert!(result["tracks"][0]["initialization"].is_null());
+    assert_eq!(
+        result["tracks"][0]["findings"][0],
+        "invalid-diagnostic-reference"
+    );
 }

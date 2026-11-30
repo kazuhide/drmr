@@ -445,13 +445,13 @@ fn initialization(value: &str, identify: &Identify<'_>) -> Result<Initialization
         .get("URI")
         .filter(|path| usable_reference(path))
         .ok_or(INVALID_REFERENCE)?;
-    let identity = identify(path).ok_or(INVALID_REFERENCE)?;
+    let resource_id = identify(path).ok_or(INVALID_REFERENCE)?;
     let range = attrs
         .get("BYTERANGE")
         .map(|value| bounded_range(value, None).ok_or("hls-init-range-unresolved"))
         .transpose()?;
     Ok(Initialization {
-        identity,
+        identity: resource_id,
         reference: InitReference {
             bases: Vec::new(),
             path: path.into(),
@@ -574,17 +574,17 @@ impl<'a> Media<'a> {
         if !std::mem::take(&mut self.pending_duration) || !usable_reference(path) {
             return Err(INVALID_PLAYLIST);
         }
-        let identity = identify(path);
+        let resource_id = identify(path);
         let previous_end = self
             .previous_media_range
-            .and_then(|(previous, end)| (Some(previous) == identity).then_some(end));
+            .and_then(|(previous, end)| (Some(previous) == resource_id).then_some(end));
         let range = self
             .pending_range
             .take()
             .and_then(|value| bounded_range(value, previous_end));
-        self.previous_media_range = identity.zip(range.map(|(_, end)| u128::from(end) + 1));
-        if let Some(identity) = identity {
-            self.segment_ranges.entry(identity).or_default().push(range);
+        self.previous_media_range = resource_id.zip(range.map(|(_, end)| u128::from(end) + 1));
+        if let Some(id) = resource_id {
+            self.segment_ranges.entry(id).or_default().push(range);
         }
 
         let index = match self.current {

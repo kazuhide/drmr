@@ -8,7 +8,7 @@ pub mod playback;
 mod reader;
 
 use super::{ConversionError, Converter};
-use crate::inspection::{self, InputFormat, Inspection};
+use crate::inspection::{self, InputFormat, Inspection, Track};
 use crate::source::FetchPolicy;
 use reader::{Location, Reader};
 use serde::{Deserialize, Serialize};
@@ -197,7 +197,7 @@ fn verify(
         license_playback_verified: false,
     };
     let targets = if format == InputFormat::Dash {
-        dash::targets(&bytes).map(|targets| vec![(source, targets)])
+        dash::targets_in(&bytes, &source).map(|targets| vec![(source, targets)])
     } else {
         hls_targets(reader, source, &bytes, &mut report.findings)
     };
@@ -223,7 +223,7 @@ fn verify(
             reader.check_cancelled()?;
             report
                 .tracks
-                .push(check_target(reader, &location, target, &mut cache));
+                .push(check_target(reader, &location, format, target, &mut cache));
         }
     }
     if report.findings.is_empty() && report.tracks.iter().all(|t| t.initialization.is_some()) {
@@ -240,7 +240,9 @@ fn hls_targets(
     findings: &mut Vec<String>,
 ) -> Result<Vec<(Location, Vec<Target>)>, &'static str> {
     use hls::Playlist;
-    let mut playlists = match hls::parse(bytes)? {
+    let mut playlists = match hls::parse_with_reference_ids(bytes, |reference| {
+        Reader::reference_id(&source, &[], reference)
+    })? {
         Playlist::Media(targets) => return Ok(vec![(source, targets)]),
         Playlist::Master(playlists) => playlists,
     };
@@ -265,7 +267,9 @@ fn hls_targets(
                 continue;
             }
         };
-        let mut targets = match hls::parse(&bytes) {
+        let mut targets = match hls::parse_with_reference_ids(&bytes, |reference| {
+            Reader::reference_id(&location, &[], reference)
+        }) {
             Ok(Playlist::Media(targets)) => targets,
             Ok(Playlist::Master(_)) => {
                 findings.push("hls-nested-multivariant-playlist".into());
@@ -287,11 +291,40 @@ fn hls_targets(
     Ok(groups)
 }
 
-type MovieCache = BTreeMap<(Location, Option<(u64, u64)>), Result<Inspection, ConversionError>>;
+struct Initializer {
+    tracks: Vec<Track>,
+    system_ids: Vec<String>,
+}
+
+impl Initializer {
+    fn from_inspection(value: Inspection) -> Result<Self, ConversionError> {
+        if value.drm_systems.len() > MAX_SYSTEM_IDS || value.tracks.len() > MAX_TARGETS {
+            return Err(ConversionError("initialization-observation-limit"));
+        }
+        let mut system_ids: Vec<_> = value
+            .drm_systems
+            .iter()
+            .filter_map(|system| match system.as_str() {
+                "widevine" => Some("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".into()),
+                "playready" => Some("9a04f079-9840-4286-ab92-e65be0885f95".into()),
+                value => normalize_kid(value),
+            })
+            .collect();
+        system_ids.sort();
+        system_ids.dedup();
+        Ok(Self {
+            tracks: value.tracks,
+            system_ids,
+        })
+    }
+}
+
+type MovieCache = BTreeMap<(Location, Option<(u64, u64)>), Result<Initializer, ConversionError>>;
 
 fn check_target(
     reader: &mut Reader<'_, '_>,
     location: &Location,
+    format: InputFormat,
     target: Target,
     cache: &mut MovieCache,
 ) -> TrackReport {
@@ -321,11 +354,12 @@ fn check_target(
                 return Err(ConversionError("invalid-initialization-reference"));
             }
             let (location, range) = (resolved, initialization.range);
-            match cache
-                .entry((location.clone(), range))
-                .or_insert_with(|| reader.movie(&location, range))
-            {
-                Ok(value) => observation(value, target.kind),
+            match cache.entry((location.clone(), range)).or_insert_with(|| {
+                reader
+                    .movie(&location, range)
+                    .and_then(Initializer::from_inspection)
+            }) {
+                Ok(value) => observation(value, format, target.kind),
                 Err(error) => Err(*error),
             }
         },
@@ -359,7 +393,7 @@ fn check_target(
     if report.scheme_check == Check::Unchecked {
         report.findings.push("scheme-unconfirmed".into());
     }
-    if report.key_id_check == Check::Unchecked {
+    if report.key_id_check == Check::Unchecked && target.reason.is_none() {
         report
             .findings
             .push(if report.declaration.key_ids.is_empty() {
@@ -373,18 +407,12 @@ fn check_target(
 }
 
 fn observation(
-    value: &Inspection,
+    value: &Initializer,
+    format: InputFormat,
     kind: TrackKind,
 ) -> Result<(TrackKind, Signaling), ConversionError> {
-    if value
-        .findings
-        .iter()
-        .any(|finding| finding.code == "invalid-pssh")
-    {
-        return Err(ConversionError("initialization-pssh-invalid"));
-    }
-    if value.drm_systems.len() > MAX_SYSTEM_IDS {
-        return Err(ConversionError("initialization-system-id-limit"));
+    if format == InputFormat::Hls && value.tracks.len() != 1 {
+        return Err(ConversionError("initialization-track-ambiguous"));
     }
     let mut candidates = value.tracks.iter().filter(|track| {
         kind == TrackKind::Unknown || matches!(track.kind, TrackKind::Unknown) || track.kind == kind
@@ -395,17 +423,6 @@ fn observation(
     if candidates.next().is_some() || track.kind == TrackKind::Unknown {
         return Err(ConversionError("initialization-track-ambiguous"));
     }
-    let mut system_ids: Vec<_> = value
-        .drm_systems
-        .iter()
-        .filter_map(|system| match system.as_str() {
-            "widevine" => Some("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".into()),
-            "playready" => Some("9a04f079-9840-4286-ab92-e65be0885f95".into()),
-            value => normalize_kid(value),
-        })
-        .collect();
-    system_ids.sort();
-    system_ids.dedup();
     Ok((
         track.kind,
         Signaling {
@@ -418,7 +435,7 @@ fn observation(
                     kid != "00000000-0000-0000-0000-000000000000" && known_scheme(track.protection)
                 })
                 .collect(),
-            system_ids,
+            system_ids: value.system_ids.clone(),
         },
     ))
 }

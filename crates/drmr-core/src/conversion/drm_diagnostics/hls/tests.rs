@@ -198,7 +198,7 @@ fn preserves_kid_conflict_across_missing_declarations_and_aliased_maps() {
         panic!("expected one target");
     };
     assert_eq!(target.scheme, Some(Protection::Cbcs));
-    assert!(target.kids.is_empty());
+    assert_eq!(target.kids, Vec::<String>::new());
     assert_eq!(target.reason, Some("hls-key-id-conflict"));
     assert!(target.init.is_some());
 }
@@ -219,7 +219,7 @@ fn reports_malformed_and_conflicting_format_kids_without_discarding_init() {
             panic!("expected one target");
         };
         assert_eq!(target.scheme, Some(Protection::Cbcs));
-        assert!(target.kids.is_empty());
+        assert_eq!(target.kids, Vec::<String>::new());
         assert_eq!(target.reason, Some(reason));
         assert!(target.init.is_some());
     }
@@ -235,7 +235,7 @@ fn reports_a_kid_declared_only_after_the_map_as_unresolved() {
     let [target] = media.as_slice() else {
         panic!("expected one target");
     };
-    assert!(target.kids.is_empty());
+    assert_eq!(target.kids, Vec::<String>::new());
     assert_eq!(target.reason, Some("hls-default-kid-unresolved"));
     assert!(target.init.is_some());
 }

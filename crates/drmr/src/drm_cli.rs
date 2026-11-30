@@ -28,7 +28,7 @@ use std::{
 
 #[derive(Args, Default)]
 pub struct AnalyzeDrmArgs {
-    /// Inspect one local PSSH box, PlayReady PRO, UUID KID or PlayReady GUID KID.
+    /// Inspect one local PSSH box, `PlayReady` PRO, UUID KID or `PlayReady` GUID KID.
     #[arg(long, value_name = "KIND", value_parser = ["pssh", "playready-pro", "kid-uuid", "kid-playready"],
         conflicts_with_all = ["metadata_only", "download_dir", "resume_download", "fetch_policy", "keys_file", "packager_bin", "max_workers", "decode", "measure"],
         help_heading = "Verification")]
@@ -54,7 +54,7 @@ pub struct VerifyDrmArgs {
         help_heading = "Input"
     )]
     fetch_config: Option<PathBuf>,
-    /// Compare schemes, default KIDs and DRM SystemIDs with a previous DRM report.
+    /// Compare schemes, default KIDs and DRM system identifiers with a previous DRM report.
     #[arg(
         long,
         requires = "drm_only",
@@ -234,28 +234,7 @@ pub fn verify(args: &VerifyArgs) -> ExitCode {
         Ok(expectation) => expectation,
         Err(error) => return configuration(error),
     };
-    let failed = if let Some(expectation) = &expectation {
-        if expectation.status != ComparisonStatus::Match {
-            Some("drm-expectations-failed")
-        } else if comparison.as_ref().is_some_and(|comparison| {
-            comparison
-                .differences
-                .iter()
-                .any(|change| !change.field.is_signaling())
-        }) {
-            Some("drm-baseline-structure-or-evidence-changed")
-        } else {
-            None
-        }
-    } else if let Some(comparison) = &comparison {
-        (comparison.status != ComparisonStatus::Match).then_some("drm-baseline-comparison-failed")
-    } else {
-        match result.status {
-            DiagnosticStatus::Consistent => None,
-            DiagnosticStatus::Mismatch => Some("drm-initialization-mismatch"),
-            DiagnosticStatus::Incomplete => Some("drm-initialization-incomplete"),
-        }
-    };
+    let failed = check_failure(result.status, comparison.as_ref(), expectation.as_ref());
     let observation = playback_bytes
         .as_deref()
         .map(|bytes| playback::validate(bytes, result.metadata_sha256.as_deref()))
@@ -288,90 +267,135 @@ pub fn verify(args: &VerifyArgs) -> ExitCode {
             serde_json::to_value(observation).expect("playback receipt serializes");
     }
     publish("verify", &progress, args.json, &value, failed, || {
-        let mut out = std::io::stdout().lock();
-        writeln!(
-            out,
-            "{} DRM initialization: {}",
-            result.format.as_str(),
-            result.status.as_str()
-        )?;
-        for track in &result.tracks {
-            writeln!(
-                out,
-                "  {} (line {}, {}): scheme {}, KID {}",
-                track.id,
-                track.line,
-                track.kind.as_str(),
-                track.scheme_check.as_str(),
-                track.key_id_check.as_str()
-            )?;
-            for (label, signaling) in std::iter::once(("manifest", &track.declaration)).chain(
-                track
-                    .initialization
-                    .as_ref()
-                    .map(|value| ("initialization", value)),
-            ) {
-                writeln!(
-                    out,
-                    "    {label}: scheme {}, KIDs [{}], SystemIDs [{}]",
-                    signaling.scheme.map_or("unknown", |scheme| scheme.as_str()),
-                    signaling.key_ids.join(", "),
-                    signaling.system_ids.join(", ")
-                )?;
-            }
-            for code in &track.findings {
-                writeln!(out, "    {code}")?;
-            }
-        }
-        for code in &result.findings {
-            writeln!(out, "  {code}")?;
-        }
-        if let Some(digest) = &result.metadata_sha256 {
-            writeln!(out, "Metadata SHA-256: {digest}")?;
-        }
-        for (label, check) in [
-            ("Baseline comparison", comparison.as_ref()),
-            ("Expectation", expectation.as_ref()),
-        ] {
-            if let Some(check) = check {
-                writeln!(out, "{label}: {}", check.status.as_str())?;
-                for change in &check.differences {
-                    writeln!(
-                        out,
-                        "  {}: {}",
-                        change.track_id.as_deref().unwrap_or("presentation"),
-                        change.field.as_str()
-                    )?;
-                }
-            }
-        }
-        if let Some(guidance) = &guidance {
-            writeln!(out, "Configuration guidance: {}", guidance.status.as_str())?;
-            if let Some(profile) = guidance.profile {
-                writeln!(
-                    out,
-                    "  Output: {} / {}",
-                    profile.format.as_str(),
-                    profile.encryption.as_str()
-                )?;
-                for field in &guidance.required_fields {
-                    writeln!(out, "  {}: {}", field.as_str(), field.description())?;
-                }
-            }
-        }
-        if let Some(observation) = &observation {
-            writeln!(
-                out,
-                "Operator playback: {} ({})",
-                observation.outcome.as_str(),
-                observation.key_system.as_str()
-            )?;
-        }
-        writeln!(
-            out,
-            "Media verification: not run. License verification by drmr: not run."
+        write_verification(
+            &result,
+            comparison.as_ref(),
+            expectation.as_ref(),
+            guidance.as_ref(),
+            observation.as_ref(),
         )
     })
+}
+
+fn check_failure(
+    status: DiagnosticStatus,
+    comparison: Option<&compare::ComparisonReport>,
+    expectation: Option<&compare::ComparisonReport>,
+) -> Option<&'static str> {
+    if let Some(expectation) = expectation {
+        if expectation.status != ComparisonStatus::Match {
+            Some("drm-expectations-failed")
+        } else if comparison.is_some_and(|comparison| {
+            comparison
+                .differences
+                .iter()
+                .any(|change| !change.field.is_signaling())
+        }) {
+            Some("drm-baseline-structure-or-evidence-changed")
+        } else {
+            None
+        }
+    } else if let Some(comparison) = comparison {
+        (comparison.status != ComparisonStatus::Match).then_some("drm-baseline-comparison-failed")
+    } else {
+        match status {
+            DiagnosticStatus::Consistent => None,
+            DiagnosticStatus::Mismatch => Some("drm-initialization-mismatch"),
+            DiagnosticStatus::Incomplete => Some("drm-initialization-incomplete"),
+        }
+    }
+}
+
+fn write_verification(
+    result: &DiagnosticReport,
+    comparison: Option<&compare::ComparisonReport>,
+    expectation: Option<&compare::ComparisonReport>,
+    guidance: Option<&guidance::ConfigurationGuidance>,
+    observation: Option<&playback::OperatorPlaybackReceipt>,
+) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{} DRM initialization: {}",
+        result.format.as_str(),
+        result.status.as_str()
+    )?;
+    for track in &result.tracks {
+        writeln!(
+            out,
+            "  {} (line {}, {}): scheme {}, KID {}",
+            track.id,
+            track.line,
+            track.kind.as_str(),
+            track.scheme_check.as_str(),
+            track.key_id_check.as_str()
+        )?;
+        for (label, signaling) in std::iter::once(("manifest", &track.declaration)).chain(
+            track
+                .initialization
+                .as_ref()
+                .map(|value| ("initialization", value)),
+        ) {
+            writeln!(
+                out,
+                "    {label}: scheme {}, KIDs [{}], SystemIDs [{}]",
+                signaling.scheme.map_or("unknown", |scheme| scheme.as_str()),
+                signaling.key_ids.join(", "),
+                signaling.system_ids.join(", ")
+            )?;
+        }
+        for code in &track.findings {
+            writeln!(out, "    {code}")?;
+        }
+    }
+    for code in &result.findings {
+        writeln!(out, "  {code}")?;
+    }
+    if let Some(digest) = &result.metadata_sha256 {
+        writeln!(out, "Metadata SHA-256: {digest}")?;
+    }
+    for (label, check) in [
+        ("Baseline comparison", comparison),
+        ("Expectation", expectation),
+    ] {
+        if let Some(check) = check {
+            writeln!(out, "{label}: {}", check.status.as_str())?;
+            for change in &check.differences {
+                writeln!(
+                    out,
+                    "  {}: {}",
+                    change.track_id.as_deref().unwrap_or("presentation"),
+                    change.field.as_str()
+                )?;
+            }
+        }
+    }
+    if let Some(guidance) = guidance {
+        writeln!(out, "Configuration guidance: {}", guidance.status.as_str())?;
+        if let Some(profile) = guidance.profile {
+            writeln!(
+                out,
+                "  Output: {} / {}",
+                profile.format.as_str(),
+                profile.encryption.as_str()
+            )?;
+            for field in &guidance.required_fields {
+                writeln!(out, "  {}: {}", field.as_str(), field.description())?;
+            }
+        }
+    }
+    if let Some(observation) = observation {
+        writeln!(
+            out,
+            "Operator playback: {} ({})",
+            observation.outcome.as_str(),
+            observation.key_system.as_str()
+        )?;
+    }
+    writeln!(
+        out,
+        "Media verification: not run. License verification by drmr: not run."
+    )
 }
 
 fn verify_input(

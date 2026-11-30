@@ -22,7 +22,7 @@ fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
     movie_bytes(file, None, MAX_METADATA_BYTES, MAX_TOP_LEVEL_BOXES)
 }
 
-pub(crate) fn movie_bytes(
+fn movie_bytes(
     file: File,
     range: Option<(u64, u64)>,
     max_bytes: u64,

@@ -14,17 +14,18 @@ The supported DASH shape is a static, single-Period MPD with a separate
 `SegmentTemplate@initialization`. Representation-level declarations are read
 with those from the enclosing AdaptationSet. HLS reads complete media playlists,
 directly or through a multivariant playlist, and uses `EXT-X-MAP` references and
-their byte ranges. Multiple candidate sample descriptions, conflicting
+their byte ranges. A supported HLS initializer describes one media track.
+Multiple candidate sample descriptions, conflicting
 declarations, and initialization references that cannot be resolved contribute
 incomplete findings. The HLS check covers default fMP4 sample protection.
 
 Local references resolve within the manifest directory. HTTP(S) requests use the
 [fetch policy](usage.md#convert-a-url), including its origin and redirect
 rules. The HTTP server must support exact byte ranges for initialization files.
-The reader takes MP4 box headers and the `moov` box within the initialization
-resource or declared range. It skips media payloads and never follows key or
-license references. It bounds manifest sizes, references, requests and movie
-metadata.
+The reader takes MP4 box headers, the `moov` box, and any top-level PSSH boxes
+within the initialization resource or declared range. It skips media payloads
+and follows manifest and initialization references only. It bounds manifest
+sizes, references, requests and movie metadata.
 
 The JSON report has `schema_version: 1` and scope `manifest-initialization`.
 Track IDs describe position in the manifest or playlist graph, and `line` points
@@ -108,7 +109,8 @@ With both files, matching intentions allow planned signaling changes, such as a
 key rotation between versions of the asset. A changed track layout or an
 unresolved check still fails the CI command. For HLS without a declared
 `KEYID`, explicit expectations can check the observed default KID. The KID's
-declaration remains unchecked in the diagnostic report.
+declaration remains unchecked in the diagnostic report. Invalid or conflicting
+KID declarations fail the expectation check.
 
 The exit status is `0` when the selected checks pass, `1` for a mismatch,
 incomplete diagnostic, or I/O failure during a check, `2` for invalid arguments
