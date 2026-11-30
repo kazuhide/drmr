@@ -255,12 +255,23 @@ impl Fetcher {
         playlist: bool,
         byte_range: Option<ByteRange>,
     ) -> Result<(Vec<u8>, String), Failure> {
+        self.read_with_redirect_policy(url, playlist, byte_range, true)
+    }
+
+    pub(crate) fn read_with_redirect_policy(
+        &self,
+        url: &str,
+        playlist: bool,
+        byte_range: Option<ByteRange>,
+        permit_redirects: bool,
+    ) -> Result<(Vec<u8>, String), Failure> {
         let cap = if playlist {
             self.policy.max_playlist_bytes
         } else {
             self.policy.max_resource_bytes
         };
         let mut sink = Sink::new(self, None, cap, playlist);
+        sink.metadata.reject_redirects = !permit_redirects;
         let effective = self.fetch_into(url, &mut sink, playlist, byte_range)?;
         let size = u128::from(sink.size);
         self.disk(size)
@@ -269,17 +280,17 @@ impl Fetcher {
         Ok((std::mem::take(&mut sink.chunks), effective))
     }
 
-    /// Probe eight bytes with Range; a bounded text manifest may ignore Range.
-    pub(crate) fn metadata_probe(&self, url: &str) -> Result<MetadataRead, Failure> {
-        self.metadata_prefix(url, 8)
-    }
-
-    /// Extend an unknown text prefix without widening ordinary fetch semantics.
-    pub(crate) fn metadata_prefix(&self, url: &str, length: u64) -> Result<MetadataRead, Failure> {
+    /// Probe a bounded prefix; a text manifest may ignore Range within its body limit.
+    pub(crate) fn metadata_prefix(
+        &self,
+        url: &str,
+        length: u64,
+        permit_redirects: bool,
+    ) -> Result<MetadataRead, Failure> {
         if !(1..=64).contains(&length) {
             return Err(Failure::Source(token("invalid-byte-range")));
         }
-        self.metadata_read(url, ByteRange { offset: 0, length }, true)
+        self.metadata_read(url, ByteRange { offset: 0, length }, true, permit_redirects)
     }
 
     /// Read exactly one validated range without accepting a whole-body fallback.
@@ -287,8 +298,9 @@ impl Fetcher {
         &self,
         url: &str,
         range: ByteRange,
+        permit_redirects: bool,
     ) -> Result<MetadataRead, Failure> {
-        self.metadata_read(url, range, false)
+        self.metadata_read(url, range, false, permit_redirects)
     }
 
     fn metadata_read(
@@ -296,6 +308,7 @@ impl Fetcher {
         url: &str,
         range: ByteRange,
         probe: bool,
+        permit_redirects: bool,
     ) -> Result<MetadataRead, Failure> {
         let cap = if probe {
             self.policy
@@ -306,6 +319,7 @@ impl Fetcher {
         };
         let mut sink = Sink::new(self, None, cap, false);
         sink.metadata.probe = probe;
+        sink.metadata.reject_redirects = !permit_redirects;
         let effective = self.fetch_into(url, &mut sink, false, Some(range))?;
         self.disk(u128::from(sink.size))
             .map_err(|fault| escape_os(fault, "OSError"))?;
@@ -756,6 +770,9 @@ impl Fetcher {
         let mut response = Response::begin(stream.as_mut()).map_err(retry_http)?;
         *responded = true;
         if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            if sink.metadata.reject_redirects {
+                return Err(fatal("metadata-redirect-disallowed"));
+            }
             let location = response.header("Location", None).unwrap_or_default();
             if location.is_empty() {
                 return Err(fatal("invalid-source-redirect"));
@@ -1054,6 +1071,7 @@ struct MetadataState {
     probe: bool,
     ignored: bool,
     total: Option<u64>,
+    reject_redirects: bool,
 }
 
 pub(crate) struct Sink<'f> {
