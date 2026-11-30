@@ -150,34 +150,35 @@ fn variant_kind(attrs: &Attributes) -> VariantKind {
                     && dimension.parse::<u32>().is_ok_and(|size| size > 0)
             })
         });
-    let Some(codecs) = attrs.get("CODECS") else {
-        return VariantKind::Single(if has_resolution {
-            TrackKind::Video
-        } else {
-            TrackKind::Unknown
-        });
-    };
-    let kinds = codecs.split(',').map(|codec| {
-        let prefix = codec.trim().split('.').next().unwrap_or("");
-        match prefix.to_ascii_lowercase().as_str() {
-            "mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "flac" | "alac" => TrackKind::Audio,
-            "avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "vp09" | "dvh1" | "dvhe" => {
-                TrackKind::Video
+    let codecs = attrs.get("CODECS");
+    let kinds = codecs
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(|codec| {
+            let prefix = codec.trim().split('.').next().unwrap_or("");
+            match prefix.to_ascii_lowercase().as_str() {
+                "mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "flac" | "alac" => TrackKind::Audio,
+                "avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "vp09" | "dvh1" | "dvhe" => {
+                    TrackKind::Video
+                }
+                _ => TrackKind::Unknown,
             }
-            _ => TrackKind::Unknown,
-        }
-    });
-    if kinds.clone().any(|kind| kind == TrackKind::Audio)
-        && kinds.clone().any(|kind| kind == TrackKind::Video)
-    {
+        });
+    let audio = attrs.get("AUDIO");
+    let video = attrs.get("VIDEO");
+    let has_audio = audio.is_some() || kinds.clone().any(|kind| kind == TrackKind::Audio);
+    let has_video =
+        has_resolution || video.is_some() || kinds.clone().any(|kind| kind == TrackKind::Video);
+    if has_audio && has_video {
         return VariantKind::Mixed(VariantGroups {
-            audio: attrs.get("AUDIO").map(str::to_owned),
-            video: attrs.get("VIDEO").map(str::to_owned),
+            audio: audio.map(str::to_owned),
+            video: video.map(str::to_owned),
         });
     }
     VariantKind::Single(match common(kinds) {
         Some(TrackKind::Audio) if !has_resolution => TrackKind::Audio,
         Some(TrackKind::Video) => TrackKind::Video,
+        None if codecs.is_none() && has_resolution => TrackKind::Video,
         _ => TrackKind::Unknown,
     })
 }

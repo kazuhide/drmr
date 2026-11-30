@@ -314,14 +314,32 @@ fn validate_reference(value: &str) -> Result<(), ConversionError> {
 
 #[cfg(target_os = "macos")]
 fn manifest_case(root: &File, name: &std::ffi::OsStr) -> LocalCase {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    probe_case(root, name)
+        .or_else(|| {
+            rustix::fs::Dir::read_from(root)
+                .ok()?
+                .take(64)
+                .filter_map(Result::ok)
+                .find_map(|entry| {
+                    probe_case(
+                        root,
+                        std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()),
+                    )
+                })
+        })
+        .unwrap_or(LocalCase::DEFAULT)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_case(root: &File, name: &std::ffi::OsStr) -> Option<LocalCase> {
     use rustix::fs::{AtFlags, statat};
     use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt as _;
 
     let flags = AtFlags::SYMLINK_NOFOLLOW;
-    let Ok(original) = statat(root, name, flags) else {
-        return LocalCase::DEFAULT;
-    };
+    let original = statat(root, name, flags).ok()?;
     let identity = (original.st_dev, original.st_ino);
     let bytes = name.as_bytes();
     let letters = bytes
@@ -338,24 +356,20 @@ fn manifest_case(root: &File, name: &std::ffi::OsStr) -> LocalCase {
                 // Multiple links can represent distinct spellings in this
                 // directory. Try the next case variant before assuming folding.
                 if original.st_nlink == 1 {
-                    return LocalCase::FoldAscii;
+                    return Some(LocalCase::FoldAscii);
                 }
             }
             Ok(_) | Err(Errno::NOENT) => {
                 // A manifest replaced during the probe cannot establish that
                 // this directory distinguishes the two spellings.
-                return if statat(root, name, flags)
+                return statat(root, name, flags)
                     .is_ok_and(|found| (found.st_dev, found.st_ino) == identity)
-                {
-                    LocalCase::Sensitive
-                } else {
-                    LocalCase::DEFAULT
-                };
+                    .then_some(LocalCase::Sensitive);
             }
             Err(_) => (),
         }
     }
-    LocalCase::DEFAULT
+    None
 }
 
 fn resolve_local<'a>(
@@ -429,6 +443,20 @@ mod tests {
             // establish case folding when both spellings can be hard links.
             std::fs::hard_link(&manifest, &alternate).unwrap();
         }
+        let (_, source) = Reader::local(&manifest, Stop::new()).unwrap();
+        let initialization = Reader::reference_key(&source, &[], "Init.mp4").unwrap();
+        let media = Reader::reference_key(&source, &[], "init.mp4").unwrap();
+        assert_eq!(initialization == media, !case_sensitive);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_aliases_probe_a_sibling_when_manifest_name_has_no_ascii_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("123");
+        std::fs::write(&manifest, b"<MPD/>").unwrap();
+        std::fs::write(directory.path().join("Init.mp4"), []).unwrap();
+        let case_sensitive = !directory.path().join("init.mp4").exists();
         let (_, source) = Reader::local(&manifest, Stop::new()).unwrap();
         let initialization = Reader::reference_key(&source, &[], "Init.mp4").unwrap();
         let media = Reader::reference_key(&source, &[], "init.mp4").unwrap();

@@ -113,6 +113,34 @@ fn diagnostic_uses_only_real_sample_table_descriptions() {
 }
 
 #[test]
+fn diagnostic_rejects_an_incomplete_sample_entry_prefix() {
+    for (kind, payload_size) in [(*b"avc1", 77), (*b"mp4a", 27)] {
+        let bytes = movie(&atom(kind, &vec![0; payload_size]), 1);
+        assert_eq!(
+            inspect_drm_initialization(&bytes),
+            Err(InspectionError("initialization-sample-entry-incomplete"))
+        );
+    }
+}
+
+#[test]
+fn diagnostic_requires_original_format_for_a_protected_sample_entry() {
+    let protection = container(
+        *b"sinf",
+        &[scheme(*b"cenc"), container(*b"schi", &[encryption(1)])],
+    );
+    let bytes = movie(&sample_entry(&[protection]), 1);
+    assert_eq!(
+        inspect_metadata(&bytes).unwrap().protection,
+        Protection::Cenc
+    );
+    assert_eq!(
+        inspect_drm_initialization(&bytes),
+        Err(InspectionError("initialization-sample-protection-invalid"))
+    );
+}
+
+#[test]
 fn diagnostic_requires_exact_protection_box_framing() {
     let normal_scheme = scheme(*b"cenc");
     let normal_tenc = encryption(1);

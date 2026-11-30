@@ -143,6 +143,18 @@ fn accepts_mixed_codecs_with_an_external_alternate_rendition_group() {
 }
 
 #[test]
+fn resolution_and_inline_audio_require_distinct_role_owners_without_codecs() {
+    let playlist = b"#EXTM3U\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Inline\"\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,AUDIO=\"audio\"\n\
+        primary.m3u8\n";
+    assert!(matches!(
+        parse(playlist),
+        Err("hls-multiplexed-variant-unsupported")
+    ));
+}
+
+#[test]
 fn refuses_mixed_codecs_without_a_separate_owner_for_one_role() {
     for (name, group, renditions) in [
         ("no group", "", ""),
