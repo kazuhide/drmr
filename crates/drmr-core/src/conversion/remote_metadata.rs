@@ -36,6 +36,15 @@ impl Converter {
         url: &str,
         policy: &FetchPolicy,
     ) -> Result<Inspection, ConversionError> {
+        self.with_remote_metadata(url, policy, |remote| remote.inspect(url))
+    }
+
+    pub(super) fn with_remote_metadata<T>(
+        &self,
+        url: &str,
+        policy: &FetchPolicy,
+        operation: impl FnOnce(&mut Remote<'_>) -> Result<T, ConversionError>,
+    ) -> Result<T, ConversionError> {
         let _scope = self
             .backend
             .scope(super::measurement::Phase::InputPreparation);
@@ -109,12 +118,12 @@ impl Converter {
             active: BTreeSet::new(),
             cache: BTreeMap::new(),
         };
-        let report = remote.inspect(url)?;
+        let report = operation(&mut remote)?;
         self.backend.check_cancelled()?;
         Ok(report)
     }
 }
-struct Remote<'a> {
+pub(super) struct Remote<'a> {
     fetcher: Fetcher,
     policy: &'a FetchPolicy,
     requests: u64,
@@ -131,6 +140,39 @@ impl Drop for Remote<'_> {
 }
 impl Remote<'_> {
     fn inspect(&mut self, url: &str) -> Result<Inspection, ConversionError> {
+        let (format, probe) = self.probe(url)?;
+        if format == InputFormat::Mp4 {
+            self.movie(probe)
+        } else {
+            let (bytes, effective) = self.manifest_body(format, probe)?;
+            self.charge(bytes.len())?;
+            if format == InputFormat::Dash {
+                inspection::inspect_dash_metadata(&bytes).map_err(|e| ConversionError(e.0))
+            } else {
+                self.hls(&bytes, &effective, inspection::HlsMetadataRole::Root)
+                    .map_err(|e| ConversionError(e.0))
+            }
+        }
+    }
+
+    pub(super) fn diagnostic_manifest(
+        &mut self,
+        url: &str,
+    ) -> Result<(Vec<u8>, String), ConversionError> {
+        self.playlists += 1;
+        if self.playlists > self.policy.max_playlists.min(32) {
+            return Err(INVALID);
+        }
+        let (format, probe) = self.probe(url)?;
+        if format == InputFormat::Mp4 {
+            return Err(INVALID);
+        }
+        let result = self.manifest_body(format, probe)?;
+        self.charge(result.0.len())?;
+        Ok(result)
+    }
+
+    fn probe(&mut self, url: &str) -> Result<(InputFormat, MetadataRead), ConversionError> {
         self.request()?;
         let mut probe = self
             .fetcher
@@ -150,26 +192,23 @@ impl Remote<'_> {
             }
             probe = prefix;
         }
-        let format = inspection::format_hint(&probe.bytes).ok_or(INVALID)?;
-        if format == InputFormat::Mp4 {
-            self.movie(probe)
+        Ok((inspection::format_hint(&probe.bytes).ok_or(INVALID)?, probe))
+    }
+
+    fn manifest_body(
+        &mut self,
+        format: InputFormat,
+        probe: MetadataRead,
+    ) -> Result<(Vec<u8>, String), ConversionError> {
+        let (bytes, effective) = if probe.total.is_some() {
+            self.manifest(&probe.effective)?
         } else {
-            let (bytes, effective) = if probe.total.is_some() {
-                self.manifest(&probe.effective)?
-            } else {
-                (probe.bytes, probe.effective)
-            };
-            if inspection::format_hint(&bytes) != Some(format) {
-                return Err(INVALID);
-            }
-            self.charge(bytes.len())?;
-            if format == InputFormat::Dash {
-                inspection::inspect_dash_metadata(&bytes).map_err(|e| ConversionError(e.0))
-            } else {
-                self.hls(&bytes, &effective, inspection::HlsMetadataRole::Root)
-                    .map_err(|e| ConversionError(e.0))
-            }
+            (probe.bytes, probe.effective)
+        };
+        if inspection::format_hint(&bytes) != Some(format) {
+            return Err(INVALID);
         }
+        Ok((bytes, effective))
     }
     fn failure(&self, error: source::Failure) -> ConversionError {
         // The cancellable stream interrupts a blocked final attempt as an I/O error.
@@ -270,16 +309,54 @@ impl Remote<'_> {
     }
     fn movie(&mut self, probe: MetadataRead) -> Result<Inspection, ConversionError> {
         let total = probe.total.ok_or(INVALID)?;
+        let bytes = self.movie_bytes(probe, 0, total, 100_000, MAX_METADATA)?;
+        inspection::inspect_mp4_metadata(&bytes).map_err(|e| ConversionError(e.0))
+    }
+
+    pub(super) fn diagnostic_movie(
+        &mut self,
+        url: &str,
+        bounds: Option<(u64, u64)>,
+        max_movie_bytes: u64,
+    ) -> Result<Vec<u8>, ConversionError> {
+        let offset = bounds.map_or(0, |(first, _)| first);
+        if bounds.is_some_and(|(first, last)| last.checked_sub(first).is_none_or(|n| n < 7)) {
+            return Err(INVALID);
+        }
+        self.request()?;
+        // A media server ignoring Range must not cause a whole-body download here.
+        let probe = self
+            .fetcher
+            .metadata_range(url, ByteRange { offset, length: 8 })
+            .map_err(|error| self.failure(error))?;
+        let total = probe.total.ok_or(INVALID)?;
+        let end = match bounds {
+            Some((_, last)) if last < total => last + 1,
+            Some(_) => return Err(INVALID),
+            None => total,
+        };
+        self.movie_bytes(probe, offset, end, 128, max_movie_bytes.min(MAX_METADATA))
+    }
+
+    fn movie_bytes(
+        &mut self,
+        probe: MetadataRead,
+        start: u64,
+        end: u64,
+        max_boxes: usize,
+        max_movie_bytes: u64,
+    ) -> Result<Vec<u8>, ConversionError> {
+        let total = probe.total.ok_or(INVALID)?;
         let url = probe.effective;
-        let mut position = 0_u64;
+        let mut position = start;
         let mut movie = None;
         let mut boxes = 0;
-        while position < total {
+        while position < end {
             boxes += 1;
-            if boxes > 100_000 || total - position < 8 {
+            if boxes > max_boxes || end - position < 8 {
                 return Err(INVALID);
             }
-            let fixed = if position == 0 {
+            let fixed = if position == start {
                 probe.bytes.clone()
             } else {
                 self.range(&url, total, position, 8)?
@@ -287,9 +364,9 @@ impl Remote<'_> {
             let size32 = u32::from_be_bytes(fixed[..4].try_into().map_err(|_| INVALID)?);
             let header = if size32 == 1 { 16 } else { 8 };
             let size = match size32 {
-                0 => total - position,
+                0 => end - position,
                 1 => {
-                    if total - position < 16 {
+                    if end - position < 16 {
                         return Err(INVALID);
                     }
                     let large = self.range(&url, total, position + 8, 8)?;
@@ -297,11 +374,11 @@ impl Remote<'_> {
                 }
                 n => u64::from(n),
             };
-            if size < header || size > total - position {
+            if size < header || size > end - position {
                 return Err(INVALID);
             }
             if &fixed[4..8] == b"moov" {
-                if movie.is_some() || size > MAX_METADATA {
+                if movie.is_some() || size > max_movie_bytes {
                     return Err(INVALID);
                 }
                 let mut bytes = self.range(&url, total, position, size)?;
@@ -321,6 +398,6 @@ impl Remote<'_> {
             }
             position = position.checked_add(size).ok_or(INVALID)?;
         }
-        inspection::inspect_mp4_metadata(&movie.ok_or(INVALID)?).map_err(|e| ConversionError(e.0))
+        movie.ok_or(INVALID)
     }
 }

@@ -5,10 +5,12 @@
 
 mod container;
 mod details;
+pub mod drm_data;
 mod manifests;
 mod planning;
 mod processing;
 
+pub(crate) use container::movie_bytes;
 pub use details::{
     Cipher, DescriptionEvidence, EncryptionUnit, FactStatus, HlsKeyMethod, InspectionDetails,
     PatternDescription, PeriodCount, ProtectionDescription, SampleCoverage,

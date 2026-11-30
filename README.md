@@ -138,6 +138,10 @@ inspect the source first, fix its fingerprints and destination, then run
 `convert --plan-file` and a fresh independent `verify --plan-file`. `plan` reads your
 output list; `plan --save` produces a different generated execution-plan file.
 
+Use [DRM diagnostics](docs/drm-diagnostics.md) to compare DASH or fMP4 HLS
+signaling with initialization metadata, check expected changes in CI, or inspect
+a PSSH box, PlayReady Object or KID on its own.
+
 Use global `--progress text` for a live terminal status and a history of finished
 stages, or `--progress json` for detailed observations on standard error. Standard
 output remains the final result. The default `auto` mode shows text with `--json`

@@ -15,19 +15,40 @@ const MAX_TOP_LEVEL_BOXES: usize = 100_000;
 const MAX_METADATA_BOXES: usize = 16_384;
 
 fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
-    let mut file = File::open(path).map_err(|_| InspectionError("input-unreadable"))?;
+    let file = File::open(path).map_err(|_| InspectionError("input-unreadable"))?;
+    movie_bytes(file, None, MAX_METADATA_BYTES, MAX_TOP_LEVEL_BOXES)
+}
+
+pub(crate) fn movie_bytes(
+    mut file: File,
+    range: Option<(u64, u64)>,
+    max_bytes: u64,
+    max_boxes: usize,
+) -> Result<Vec<u8>, InspectionError> {
     let length = file
         .metadata()
         .map_err(|_| InspectionError("input-unreadable"))?
         .len();
-    let mut position = 0_u64;
+    let (mut position, end) = if let Some((start, last)) = range {
+        if start > last || last >= length {
+            return Err(InspectionError("invalid-initialization-range"));
+        }
+        (start, last + 1)
+    } else {
+        (0, length)
+    };
+    file.seek(SeekFrom::Start(position))
+        .map_err(|_| InspectionError("input-unreadable"))?;
     let mut bytes = Vec::new();
     let mut moov_count = 0;
     let mut count = 0;
-    while position < length {
+    while position < end {
         count += 1;
-        if count > MAX_TOP_LEVEL_BOXES {
+        if count > max_boxes {
             return Err(InspectionError("mp4-box-count-limit"));
+        }
+        if end - position < 8 {
+            return Err(InspectionError("invalid-mp4-box"));
         }
         let mut fixed = [0_u8; 8];
         file.read_exact(&mut fixed)
@@ -36,8 +57,11 @@ fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
         let kind = &fixed[4..];
         let mut header = fixed.to_vec();
         let size = match size32 {
-            0 => length - position,
+            0 => end - position,
             1 => {
+                if end - position < 16 {
+                    return Err(InspectionError("invalid-mp4-box"));
+                }
                 let mut large = [0_u8; 8];
                 file.read_exact(&mut large)
                     .map_err(|_| InspectionError("invalid-mp4-box"))?;
@@ -46,7 +70,7 @@ fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
             }
             size => u64::from(size),
         };
-        if size < header.len() as u64 || size > length - position {
+        if size < header.len() as u64 || size > end - position {
             return Err(InspectionError("invalid-mp4-box"));
         }
         if kind == b"moov" {
@@ -54,7 +78,7 @@ fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
             if moov_count > 1 {
                 return Err(InspectionError("multiple-mp4-movie-boxes"));
             }
-            if size > MAX_METADATA_BYTES {
+            if size > max_bytes.min(MAX_METADATA_BYTES) {
                 return Err(InspectionError("mp4-metadata-size-limit"));
             }
             // A size-zero movie extends to EOF; give the standalone metadata its exact size.

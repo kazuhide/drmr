@@ -208,6 +208,94 @@ fn progress(events: &Collector) -> Vec<drmr_core::events::Record> {
         .filter(|r| r.get("stage").and_then(serde_json::Value::as_str) == Some("acquisition"))
         .collect()
 }
+
+#[test]
+fn drm_url_diagnostics_read_only_manifests_and_exact_initialization_ranges() {
+    let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.64001f\"\nmedia.m3u8?token=playlist-secret\n";
+    let movie = movie();
+    let padding = 1024;
+    let maximum = (padding + movie.len() - 1) as u64;
+    let media = format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"skd://license-secret\"\n#EXT-X-MAP:URI=\"asset.mp4?token=init-secret\",BYTERANGE=\"{}@{padding}\"\n#EXTINF:2,\nprivate-segment.m4s\n#EXT-X-ENDLIST\n",
+        movie.len()
+    );
+    let mut asset = vec![0; padding];
+    asset.extend(&movie);
+    asset.extend([0; 2048]);
+    let server = Server::new(
+        BTreeMap::from([
+            ("/entry", Body::Bytes(master.to_vec())),
+            ("/media.m3u8", Body::Bytes(media.into_bytes())),
+            ("/asset.mp4", Body::Bytes(asset)),
+        ]),
+        true,
+        false,
+    );
+    let events = Arc::new(Collector::default());
+    let settings = policy();
+    let report = converter(Stop::new(), events.clone())
+        .verify_drm_url(&server.url(), &settings)
+        .unwrap();
+    assert_eq!(report.status.as_str(), "mismatch", "{report:?}");
+    assert_eq!(report.tracks[0].scheme_check.as_str(), "mismatch");
+    let callers = server.calls.lock().unwrap();
+    assert!(
+        callers
+            .iter()
+            .any(|(target, _)| target.starts_with("/media.m3u8"))
+    );
+    assert!(
+        callers
+            .iter()
+            .any(|(target, _)| target.starts_with("/asset.mp4"))
+    );
+    for (target, range) in callers.iter() {
+        let path = target.split('?').next().unwrap();
+        assert!(matches!(path, "/entry" | "/media.m3u8" | "/asset.mp4"));
+        if path == "/asset.mp4" {
+            let (start, end) = range.expect("only ranged initialization reads");
+            assert!(start >= padding as u64 && end <= maximum);
+        }
+    }
+    let result = serde_json::to_string(&report).unwrap();
+    let messages = format!("{:?}", progress(&events));
+    for sentinel in [
+        "source-secret",
+        "playlist-secret",
+        "init-secret",
+        "license-secret",
+        "private-segment",
+    ] {
+        assert!(!result.contains(sentinel));
+        assert!(!messages.contains(sentinel));
+    }
+}
+
+#[test]
+fn drm_url_diagnostics_refuse_an_initializer_that_ignores_range() {
+    let manifest = b"<MPD xmlns='urn:mpeg:dash:schema:mpd:2011' type='static'><Period><AdaptationSet contentType='video'><SegmentTemplate initialization='init.mp4' media='unread.m4s'/><Representation id='v' bandwidth='1000'/></AdaptationSet></Period></MPD>";
+    let server = Server::new(
+        BTreeMap::from([
+            ("/entry", Body::Bytes(manifest.to_vec())),
+            ("/init.mp4", Body::Bytes(movie())),
+        ]),
+        false,
+        false,
+    );
+    let report = converter(Stop::new(), Arc::new(Collector::default()))
+        .verify_drm_url(&server.url(), &policy())
+        .unwrap();
+    assert_eq!(report.status.as_str(), "incomplete");
+    assert!(report.tracks[0].initialization.is_none());
+    assert!(report.metadata_sha256.is_none());
+    assert_eq!(
+        server.calls.lock().unwrap().as_slice(),
+        &[
+            ("/entry?source-secret=synthetic".into(), Some((0, 7))),
+            ("/init.mp4".into(), Some((0, 7))),
+        ]
+    );
+}
 #[test]
 fn remote_metadata_manifests_follow_only_playlists_without_keys_or_media() {
     let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,CODECS=\"avc1\"\nchild.m3u8?signature=child-secret\n";

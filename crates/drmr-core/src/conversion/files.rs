@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod publication;
+pub(super) mod publication;
 mod relocation;
 pub(super) use publication::PublicationSource;
 pub(in crate::conversion) use relocation::StageRelocation;

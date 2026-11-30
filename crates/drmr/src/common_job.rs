@@ -227,6 +227,7 @@ fn invoke(request: ChildRequest) -> ExitCode {
             analyze_cli::analyze(&analyze_cli::AnalyzeArgs {
                 input,
                 metadata_only: false,
+                drm: Default::default(),
                 acquisition: crate::download_cli::DownloadOptions {
                     download_dir,
                     fetch_policy,
@@ -298,6 +299,7 @@ fn invoke(request: ChildRequest) -> ExitCode {
             output: None,
             plan: Some(plan_file),
             outputs: None,
+            drm: Default::default(),
             manifest: convert_cli::ManifestArgs {
                 manifest_only: false,
                 external_validator: false,

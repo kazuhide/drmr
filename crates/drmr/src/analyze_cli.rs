@@ -23,6 +23,8 @@ pub struct AnalyzeArgs {
     #[arg(help_heading = "Verification")]
     pub metadata_only: bool,
     #[command(flatten)]
+    pub drm: crate::drm_cli::AnalyzeDrmArgs,
+    #[command(flatten)]
     pub acquisition: crate::download_cli::DownloadOptions,
     /// Protected schema-version-1 or 2 JSON input keys; output domains are not selected.
     #[arg(long)]
@@ -270,6 +272,9 @@ fn metadata_analysis(
 }
 
 pub fn analyze(args: &AnalyzeArgs) -> ExitCode {
+    if let Some(kind) = args.drm.drm_data.as_deref() {
+        return crate::drm_cli::analyze(args, kind);
+    }
     let progress = Arc::new(Progress::new(!args.json));
     progress.mark("configuration");
     let input = match crate::download_cli::Input::parse(args.input.as_os_str()) {

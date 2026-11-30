@@ -12,6 +12,7 @@ mod conversion_summary;
 mod convert_cli;
 mod doctor;
 mod download_cli;
+mod drm_cli;
 mod inspect_cli;
 mod output_cli;
 mod plan_cli;
@@ -79,7 +80,7 @@ enum Command {
     Analyze(analyze_cli::AnalyzeArgs),
     /// Convert media with independent input/output keys and round-trip checks.
     Convert(convert_cli::ConvertArgs),
-    /// Compare result media with its original source, including every packet timestamp.
+    /// Verify media correspondence, manifest rules, or DRM initialization metadata.
     Verify(convert_cli::VerifyArgs),
     /// Describe conversion intent or save an execution plan.
     #[command(
@@ -226,7 +227,11 @@ fn protect_report(command: &Command) -> Result<(), drmr_core::conversion::Conver
                 source(input)?;
             }
             if let Some(output) = &args.output {
-                reporting::protect_source(output)?;
+                if args.drm.drm_only {
+                    crate::drm_cli::protect_report(output, &args.drm)?;
+                } else {
+                    reporting::protect_source(output)?;
+                }
             }
             files(&[
                 args.keys_file.as_ref(),
