@@ -339,8 +339,10 @@ fn check_sample_description(bytes: &[u8], stsd: &Mp4Box) -> Result<(), Inspectio
                 .payload(bytes)
                 .try_into()
                 .map_err(|_| invalid)?;
+            let role = kind(format);
             if matches!(&format, b"encv" | b"enca")
-                || kind(format) != kind(entry.kind())
+                || role == TrackKind::Unknown
+                || role != kind(entry.kind())
                 || unique_child(sinf, *b"schm")?
                     .is_some_and(|item| !valid_scheme_box(item.header.payload(bytes)))
             {

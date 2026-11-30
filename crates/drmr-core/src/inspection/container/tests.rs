@@ -149,6 +149,7 @@ fn diagnostic_requires_the_original_format_to_agree_with_the_wrapper_role() {
         (*b"encv", 78, *b"mp4a"),
         (*b"enca", 28, *b"avc1"),
         (*b"encv", 78, *b"encv"),
+        (*b"dvh1", 78, *b"ac-4"),
     ] {
         let protection = container(
             *b"sinf",

@@ -275,11 +275,9 @@ impl Renditions {
         // A URI-less rendition is carried inside the primary media playlist.
         let carried = |group: Option<&[Rendition]>| {
             group.is_some_and(|members| {
-                members.iter().any(|member| match member {
-                    Rendition::Inline => true,
-                    Rendition::Playlist(Some(member)) => Some(*member) == identity,
-                    Rendition::Playlist(None) => false,
-                })
+                members
+                    .iter()
+                    .any(|member| matches!(member, Rendition::Inline))
             })
         };
         match variant.kind {

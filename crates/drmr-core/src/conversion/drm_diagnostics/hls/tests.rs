@@ -170,6 +170,22 @@ fn uri_less_renditions_establish_the_primary_kind_without_codec_hints() {
 }
 
 #[test]
+fn an_external_rendition_does_not_make_the_primary_carry_its_kind() {
+    let playlist = b"#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=64000,AUDIO=\"selected\"\npack%2Fmain.m3u8\n\
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"selected\",NAME=\"Main\",URI=\"pack/main.m3u8\"\n";
+    let Playlist::Master(references, _) = parse(playlist).unwrap() else {
+        panic!("expected a multivariant playlist");
+    };
+    let [primary, alternate] = references.as_slice() else {
+        panic!("expected two references");
+    };
+    assert_eq!(primary.identity, alternate.identity);
+    assert_eq!(primary.kind, TrackKind::Unknown);
+    assert_eq!(alternate.kind, TrackKind::Audio);
+}
+
+#[test]
 fn refuses_mixed_codecs_without_a_separate_owner_for_one_role() {
     for (name, group, renditions) in [
         ("no group", "", ""),
