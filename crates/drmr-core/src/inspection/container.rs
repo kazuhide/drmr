@@ -17,6 +17,9 @@ const MAX_METADATA_BOXES: usize = 16_384;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, feature = "lean-conformance"))]
+mod lean_budget;
+
 fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
     let file = File::open(path).map_err(|_| InspectionError("input-unreadable"))?;
     movie_bytes(file, None, MAX_METADATA_BYTES, MAX_TOP_LEVEL_BOXES)

@@ -4,6 +4,8 @@ pub mod compare;
 mod dash;
 pub mod guidance;
 mod hls;
+#[cfg(all(test, feature = "lean-conformance"))]
+mod lean_verdict_tests;
 pub mod playback;
 mod reader;
 

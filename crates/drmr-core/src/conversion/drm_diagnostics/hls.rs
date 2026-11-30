@@ -851,3 +851,6 @@ pub(super) fn parse_with_reference_ids(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "lean-conformance"))]
+mod lean_bounds;

@@ -19,6 +19,8 @@ pub mod toolrun;
 
 /// The crate version (the workspace version).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(all(test, feature = "lean-conformance"))]
+mod lean_conformance;
 pub mod native;
 #[cfg(test)]
 mod test_harness;

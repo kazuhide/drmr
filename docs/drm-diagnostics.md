@@ -122,6 +122,33 @@ incomplete diagnostic, or I/O failure during a check, `2` for invalid arguments
 or comparison configuration, and `130` on cancellation. `--report-file FILE`
 writes a new private JSON file. Place it outside the local source directory.
 
+## Recheck a diagnostic report with Lean
+
+The Lean checker recomputes scheme and default-KID checks and the overall
+diagnostic status from a version-1 `verify --drm-only` report.
+Generate a report with drmr, then run the checker with the Lean toolchain pinned
+in `formal/lean-toolchain`:
+
+```sh
+drmr verify asset/manifest.mpd --drm-only --report-file /tmp/drm-report.json
+cd formal
+lake exe drm-proof report /tmp/drm-report.json
+```
+
+The checker returns `0` for internally consistent evidence and a `consistent`
+status, `1` when a valid report records `mismatch` or `incomplete`, and `2`
+when it cannot read or validate the diagnostic fields. The checker uses the
+recorded scheme, KID and finding fields. Authenticate the report and verify its
+source, media, and playback separately.
+
+From the repository root, `python3 tools/verify_drm_lean.py` reruns the Lean
+kernel checks and checks the allowed axiom dependencies. It exercises the Rust
+implementation using cases generated from the models for diagnostic verdicts,
+HLS initialization byte ranges, local MP4 metadata budgets, and PlayReady GUID
+byte order. CI also runs the Lean checker on reports from the compiled CLI.
+The theorems apply to the Lean models. The generated cases test their agreement
+with Rust on those inputs. The normal drmr build requires only Rust.
+
 ## Prepare configuration and record playback
 
 ```sh

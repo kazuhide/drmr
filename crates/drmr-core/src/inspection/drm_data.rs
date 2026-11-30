@@ -339,3 +339,6 @@ fn uuid_text(uuid: [u8; 16]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "lean-conformance"))]
+mod lean_kid;
