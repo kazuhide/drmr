@@ -41,10 +41,16 @@ fn sample_entry(parts: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn movie(entry: &[u8], count: u32) -> Vec<u8> {
-    let payload = [&[0; 4], count.to_be_bytes().as_slice(), entry].concat();
     [b"stbl", b"minf", b"mdia", b"trak", b"moov"]
         .into_iter()
-        .fold(atom(*b"stsd", &payload), |bytes, kind| atom(*kind, &bytes))
+        .fold(description(entry, count), |bytes, kind| atom(*kind, &bytes))
+}
+
+fn description(entry: &[u8], count: u32) -> Vec<u8> {
+    atom(
+        *b"stsd",
+        &[&[0; 4], count.to_be_bytes().as_slice(), entry].concat(),
+    )
 }
 
 #[test]
@@ -86,6 +92,54 @@ fn diagnostic_stsd_requires_the_declared_count_to_match_its_children() {
             Err(InspectionError(
                 "initialization-sample-description-count-invalid"
             ))
+        );
+    }
+}
+
+#[test]
+fn diagnostic_uses_only_real_sample_table_descriptions() {
+    let sample = description(&sample_entry(&[sinf()]), 1);
+    let bytes = container(*b"moov", &[container(*b"udta", &[sample])]);
+    assert_eq!(
+        inspect_metadata(&bytes).unwrap().protection,
+        Protection::Cenc
+    );
+    assert_eq!(
+        inspect_drm_initialization(&bytes),
+        Err(InspectionError(
+            "initialization-sample-description-location-invalid"
+        ))
+    );
+}
+
+#[test]
+fn diagnostic_requires_exact_protection_box_framing() {
+    let normal_scheme = scheme(*b"cenc");
+    let normal_tenc = encryption(1);
+    let mut unknown_version = normal_scheme.clone();
+    unknown_version[8] = 1;
+    let mut unknown_flags = normal_tenc.clone();
+    unknown_flags[11] = 1;
+    let mut trailing = normal_tenc.clone();
+    trailing[3] += 1;
+    trailing.push(0);
+    for (schm, tenc) in [
+        (unknown_version, normal_tenc),
+        (normal_scheme.clone(), unknown_flags),
+        (normal_scheme, trailing),
+    ] {
+        let metadata = container(
+            *b"sinf",
+            &[atom(*b"frma", b"avc1"), schm, container(*b"schi", &[tenc])],
+        );
+        let bytes = movie(&sample_entry(&[metadata]), 1);
+        assert_eq!(
+            inspect_metadata(&bytes).unwrap().protection,
+            Protection::Cenc
+        );
+        assert_eq!(
+            inspect_drm_initialization(&bytes),
+            Err(InspectionError("initialization-sample-protection-invalid"))
         );
     }
 }

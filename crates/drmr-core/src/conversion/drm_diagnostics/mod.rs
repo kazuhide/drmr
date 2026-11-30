@@ -72,6 +72,7 @@ fn normalize_kid(value: &str) -> Option<String> {
 
 const MAX_TARGETS: usize = 128;
 const MAX_SYSTEM_IDS: usize = 64;
+const MAX_HLS_ROLE_REFERENCES: usize = 131_072;
 const SCOPE: &str = "manifest-initialization";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +182,7 @@ fn verify(
     reader: &mut Reader<'_, '_>,
     source: &Location,
 ) -> Result<DiagnosticReport, ConversionError> {
-    let (bytes, source) = reader.manifest(source)?;
+    let (bytes, source) = reader.manifest(source, true)?;
     let format = inspection::format_hint(&bytes)
         .filter(|format| *format != InputFormat::Mp4)
         .ok_or(ConversionError("drm-diagnostics-manifest-required"))?;
@@ -240,21 +241,33 @@ fn hls_targets(
     findings: &mut Vec<String>,
 ) -> Result<Vec<(Location, Vec<Target>)>, &'static str> {
     use hls::Playlist;
-    let mut playlists = match hls::parse_with_reference_ids(bytes, |reference| {
+    let (mut playlists, master_roles) = match hls::parse_with_reference_ids(bytes, |reference| {
         Reader::reference_id(&source, &[], reference)
     })? {
-        Playlist::Media(targets) => return Ok(vec![(source, targets)]),
-        Playlist::Master(playlists) => playlists,
+        Playlist::Media(targets, _) => return Ok(vec![(source, targets)]),
+        Playlist::Master(playlists, roles) => (playlists, roles),
     };
     playlists.sort_by_key(|playlist| playlist.line);
     let mut groups = Vec::new();
+    let mut role_count = master_roles.count();
+    let mut all_roles = vec![master_roles];
     for (index, playlist) in playlists.into_iter().enumerate() {
+        if let Some(identity) = Reader::reference_id(&source, &[], &playlist.path)
+            && all_roles.iter().any(|roles| {
+                roles
+                    .initialization_conflict(&identity.alias, None)
+                    .is_some()
+            })
+        {
+            findings.push("hls-playlist-reference-overlaps-resource".into());
+            continue;
+        }
         let resolved = Reader::resolve(&source, &[], &playlist.path);
         let result = resolved.and_then(|location| {
             if location == source {
                 return Err(ConversionError("hls-playlist-reference-cycle"));
             }
-            reader.manifest(&location)
+            reader.manifest(&location, false)
         });
         let (bytes, location) = match result {
             Ok(result) if result.1 != source => result,
@@ -267,24 +280,43 @@ fn hls_targets(
                 continue;
             }
         };
-        let mut targets = match hls::parse_with_reference_ids(&bytes, |reference| {
+        let (mut targets, roles) = match hls::parse_with_reference_ids(&bytes, |reference| {
             Reader::reference_id(&location, &[], reference)
         }) {
-            Ok(Playlist::Media(targets)) => targets,
-            Ok(Playlist::Master(_)) => {
+            Ok(Playlist::Media(targets, roles)) => (targets, roles),
+            Ok(Playlist::Master(..)) => {
                 findings.push("hls-nested-multivariant-playlist".into());
                 continue;
             }
+            Err(code @ "hls-variable-substitution-unsupported") => return Err(code),
             Err(code) => {
                 findings.push(code.into());
                 continue;
             }
         };
+        role_count += roles.count();
+        if role_count > MAX_HLS_ROLE_REFERENCES {
+            return Err("hls-reference-limit");
+        }
+        all_roles.push(roles);
         for target in &mut targets {
             target.label = format!("playlist-{:03}/{}", index + 1, target.label);
             target.kind = playlist.kind;
         }
         groups.push((location, targets));
+    }
+    for (location, targets) in &mut groups {
+        for target in targets {
+            if let Some(init) = &target.init
+                && let Some(identity) = Reader::reference_id(location, &init.bases, &init.path)
+                && let Some(reason) = all_roles
+                    .iter()
+                    .find_map(|roles| roles.initialization_conflict(&identity.alias, init.range))
+            {
+                target.init = None;
+                target.reason = Some(reason);
+            }
+        }
     }
     findings.sort();
     findings.dedup();
@@ -300,6 +332,15 @@ impl Initializer {
     fn from_inspection(value: Inspection) -> Result<Self, ConversionError> {
         if value.drm_systems.len() > MAX_SYSTEM_IDS || value.tracks.len() > MAX_TARGETS {
             return Err(ConversionError("initialization-observation-limit"));
+        }
+        if value
+            .tracks
+            .iter()
+            .any(|track| track.protection == Protection::Unknown)
+        {
+            return Err(ConversionError(
+                "initialization-sample-protection-unconfirmed",
+            ));
         }
         let mut system_ids: Vec<_> = value
             .drm_systems

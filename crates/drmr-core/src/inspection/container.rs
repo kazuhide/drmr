@@ -211,9 +211,7 @@ fn inspect_metadata_with_checks(
         .copied()
         .filter(|item| item.kind() == *b"stsd");
     if strict_initialization {
-        for description in descriptions.clone() {
-            check_sample_description(bytes, description)?;
-        }
+        check_sample_tables(bytes, &boxes, descriptions.clone().count())?;
     }
     let entries = mp4::sample_entries_from_boxes(bytes, &boxes);
     if entries.is_empty() {
@@ -283,6 +281,37 @@ fn inspect_metadata_with_checks(
     .with_details(super::PeriodCount::not_applicable()))
 }
 
+fn check_sample_tables(
+    bytes: &[u8],
+    boxes: &[Mp4Box],
+    description_count: usize,
+) -> Result<(), InspectionError> {
+    let mut level: Vec<_> = boxes
+        .iter()
+        .filter(|item| item.kind() == *b"moov")
+        .collect();
+    for kind in [*b"trak", *b"mdia", *b"minf", *b"stbl"] {
+        level = level
+            .into_iter()
+            .flat_map(|item| &item.children)
+            .filter(|item| item.kind() == kind)
+            .collect();
+    }
+    let mut found = 0;
+    for table in level {
+        if let Some(description) = unique_child(table, *b"stsd")? {
+            check_sample_description(bytes, description)?;
+            found += 1;
+        }
+    }
+    if found != description_count {
+        return Err(InspectionError(
+            "initialization-sample-description-location-invalid",
+        ));
+    }
+    Ok(())
+}
+
 fn check_sample_description(bytes: &[u8], stsd: &Mp4Box) -> Result<(), InspectionError> {
     let declared = stsd
         .header
@@ -295,16 +324,58 @@ fn check_sample_description(bytes: &[u8], stsd: &Mp4Box) -> Result<(), Inspectio
             "initialization-sample-description-count-invalid",
         ));
     }
+    let invalid = InspectionError("initialization-sample-protection-invalid");
     for entry in &stsd.children {
         if let Some(sinf) = unique_child(entry, *b"sinf")? {
-            unique_child(sinf, *b"frma")?;
-            unique_child(sinf, *b"schm")?;
-            if let Some(schi) = unique_child(sinf, *b"schi")? {
-                unique_child(schi, *b"tenc")?;
+            if unique_child(sinf, *b"frma")?
+                .is_some_and(|item| item.header.payload(bytes).len() != 4)
+                || unique_child(sinf, *b"schm")?
+                    .is_some_and(|item| !valid_scheme_box(item.header.payload(bytes)))
+            {
+                return Err(invalid);
+            }
+            if let Some(schi) = unique_child(sinf, *b"schi")?
+                && unique_child(schi, *b"tenc")?
+                    .is_some_and(|item| !valid_track_encryption_box(item.header.payload(bytes)))
+            {
+                return Err(invalid);
             }
         }
     }
     Ok(())
+}
+
+fn valid_scheme_box(payload: &[u8]) -> bool {
+    let [0, 0, 0, flags, body @ ..] = payload else {
+        return false;
+    };
+    let Some(uri) = body.get(8..) else {
+        return false;
+    };
+    match flags {
+        0 => uri.is_empty(),
+        1 => uri
+            .strip_suffix(&[0])
+            .is_some_and(|value| !value.contains(&0)),
+        _ => false,
+    }
+}
+
+fn valid_track_encryption_box(payload: &[u8]) -> bool {
+    if payload.len() < 24
+        || payload[0] > 1
+        || payload[1..5] != [0; 4]
+        || (payload[0] == 0 && payload[5] != 0)
+    {
+        return false;
+    }
+    match (payload[6], payload[7]) {
+        (0, 0) | (1, 8 | 16) => payload.len() == 24,
+        (1, 0) => payload
+            .get(24)
+            .is_some_and(|size| matches!(size, 8 | 16) && payload.len() == 25 + usize::from(*size)),
+        _ => false,
+    }
 }
 
 fn unique_child(parent: &Mp4Box, kind: FourCc) -> Result<Option<&Mp4Box>, InspectionError> {

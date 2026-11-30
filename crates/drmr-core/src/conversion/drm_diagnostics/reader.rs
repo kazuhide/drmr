@@ -22,8 +22,28 @@ const LOCAL_BASE: &str = "https://drmr.invalid/local-root/";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Location {
-    Local(PathBuf),
+    Local { path: PathBuf, case: LocalCase },
     Remote(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LocalCase {
+    Sensitive,
+    FoldAscii,
+}
+
+impl LocalCase {
+    const DEFAULT: Self = if cfg!(any(windows, target_os = "macos")) {
+        Self::FoldAscii
+    } else {
+        Self::Sensitive
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReferenceIdentity {
+    pub(super) resolved: [u8; 32],
+    pub(super) alias: [u8; 32],
 }
 
 struct Local {
@@ -81,7 +101,7 @@ impl<'a, 'p> Reader<'a, 'p> {
 
     pub(super) fn local(path: &Path, stop: Stop) -> Result<(Self, Location), ConversionError> {
         let path = path.canonicalize().map_err(|_| UNREADABLE)?;
-        let name = path.file_name().ok_or(UNREADABLE)?.into();
+        let name = path.file_name().ok_or(UNREADABLE)?.to_os_string();
         let path = path.parent().ok_or(UNREADABLE)?.to_path_buf();
         #[cfg(windows)]
         let root = publication::open_directory(&path, false).map_err(|_| UNREADABLE)?;
@@ -97,9 +117,16 @@ impl<'a, 'p> Reader<'a, 'p> {
                 .map_err(|_| UNREADABLE)?,
             )
         };
+        #[cfg(target_os = "macos")]
+        let case = manifest_case(&root, &name);
+        #[cfg(not(target_os = "macos"))]
+        let case = LocalCase::DEFAULT;
         Ok((
             Self::new(Source::Local(Local { path, root }), stop),
-            Location::Local(name),
+            Location::Local {
+                path: name.into(),
+                case,
+            },
         ))
     }
 
@@ -127,14 +154,19 @@ impl<'a, 'p> Reader<'a, 'p> {
                 for value in chain {
                     validate_reference(value)?;
                     url = source::child_url(&url, value).map_err(|_| INVALID)?;
-                    source::origin(&url).map_err(|_| INVALID)?;
-                    if url.len() > 4096 {
+                    let origin = source::origin(&url).map_err(|_| INVALID)?;
+                    if url.len() > 4096
+                        || !(origin.starts_with("http://") || origin.starts_with("https://"))
+                    {
                         return Err(INVALID);
                     }
                 }
                 Ok(Location::Remote(url))
             }
-            Location::Local(path) => resolve_local(path, chain).map(Location::Local),
+            Location::Local { path, case } => Ok(Location::Local {
+                path: resolve_local(path, chain)?,
+                case: *case,
+            }),
         }
     }
 
@@ -144,8 +176,16 @@ impl<'a, 'p> Reader<'a, 'p> {
         parent: &Location,
         bases: &[String],
         reference: &str,
-    ) -> Option<[u8; 32]> {
-        Some(Sha256::digest(Self::reference_key(parent, bases, reference)?).into())
+    ) -> Option<ReferenceIdentity> {
+        let location = Self::resolve(parent, bases, reference).ok()?;
+        let resolved = match &location {
+            Location::Local { path, .. } => Sha256::digest(path.as_os_str().as_encoded_bytes()),
+            Location::Remote(url) => Sha256::digest(url.split('#').next()?),
+        };
+        Some(ReferenceIdentity {
+            resolved: resolved.into(),
+            alias: Sha256::digest(Self::alias_key(&location)?).into(),
+        })
     }
 
     pub(super) fn reference_key(
@@ -154,18 +194,22 @@ impl<'a, 'p> Reader<'a, 'p> {
         reference: &str,
     ) -> Option<String> {
         let location = Self::resolve(parent, bases, reference).ok()?;
+        Self::alias_key(&location)
+    }
+
+    fn alias_key(location: &Location) -> Option<String> {
         match location {
-            Location::Local(path) => {
-                #[cfg(any(windows, target_os = "macos"))]
-                let path = PathBuf::from(path.to_string_lossy().to_ascii_lowercase());
-                Some(format!(
-                    "file:{}",
-                    pyurl::quote_from_bytes(path.as_os_str().as_encoded_bytes())
-                ))
+            Location::Local { path, case } => {
+                let bytes = path.as_os_str().as_encoded_bytes();
+                let quoted = match case {
+                    LocalCase::Sensitive => pyurl::quote_from_bytes(bytes),
+                    LocalCase::FoldAscii => pyurl::quote_from_bytes(&bytes.to_ascii_lowercase()),
+                };
+                Some(format!("file:{quoted}"))
             }
             Location::Remote(url) => {
-                let parts = pyurl::urlsplit(&url, "").ok()?;
-                let origin = source::origin(&url).ok()?;
+                let parts = pyurl::urlsplit(url, "").ok()?;
+                let origin = source::origin(url).ok()?;
                 let path = pyurl::unquote_bytes(parts.path.as_bytes());
                 let path = pyurl::quote_from_bytes(if path.is_empty() { b"/" } else { &path });
                 Some(format!("{origin}{path}?{}", parts.query))
@@ -176,6 +220,7 @@ impl<'a, 'p> Reader<'a, 'p> {
     pub(super) fn manifest(
         &mut self,
         location: &Location,
+        permit_redirects: bool,
     ) -> Result<(Vec<u8>, Location), ConversionError> {
         self.check_cancelled()?;
         if self.manifests >= MAX_PLAYLISTS || self.manifest_bytes >= MAX_MANIFEST_BYTES {
@@ -184,7 +229,7 @@ impl<'a, 'p> Reader<'a, 'p> {
         self.manifests += 1;
         let budget = (MAX_MANIFEST_BYTES - self.manifest_bytes).min(inspection::MAX_MANIFEST_BYTES);
         let (bytes, effective) = match (&mut self.source, location) {
-            (Source::Local(local), Location::Local(path)) => {
+            (Source::Local(local), Location::Local { path, .. }) => {
                 let mut file = local.open(path)?;
                 let mut bytes = Vec::new();
                 let prefix = (&mut file).take(64.min(budget)).read_to_end(&mut bytes);
@@ -203,7 +248,7 @@ impl<'a, 'p> Reader<'a, 'p> {
                 (bytes, location.clone())
             }
             (Source::Remote(remote), Location::Remote(url)) => {
-                let (bytes, effective) = remote.diagnostic_manifest(url)?;
+                let (bytes, effective) = remote.diagnostic_manifest(url, permit_redirects)?;
                 self.manifest_bytes += bytes.len() as u64;
                 (bytes, Location::Remote(effective))
             }
@@ -223,13 +268,15 @@ impl<'a, 'p> Reader<'a, 'p> {
     ) -> Result<Inspection, ConversionError> {
         self.check_cancelled()?;
         let bytes = match (&mut self.source, location) {
-            (Source::Local(local), Location::Local(path)) => inspection::drm_initialization_bytes(
-                local.open(path)?,
-                range,
-                &mut self.remaining_movie_bytes,
-                128,
-            )
-            .map_err(|error| ConversionError(error.0))?,
+            (Source::Local(local), Location::Local { path, .. }) => {
+                inspection::drm_initialization_bytes(
+                    local.open(path)?,
+                    range,
+                    &mut self.remaining_movie_bytes,
+                    128,
+                )
+                .map_err(|error| ConversionError(error.0))?
+            }
             (Source::Remote(remote), Location::Remote(url)) => {
                 let bytes = remote.diagnostic_movie(
                     url,
@@ -263,6 +310,52 @@ fn validate_reference(value: &str) -> Result<(), ConversionError> {
         return Err(INVALID);
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn manifest_case(root: &File, name: &std::ffi::OsStr) -> LocalCase {
+    use rustix::fs::{AtFlags, statat};
+    use rustix::io::Errno;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let flags = AtFlags::SYMLINK_NOFOLLOW;
+    let Ok(original) = statat(root, name, flags) else {
+        return LocalCase::DEFAULT;
+    };
+    let identity = (original.st_dev, original.st_ino);
+    let bytes = name.as_bytes();
+    let letters = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| byte.is_ascii_alphabetic())
+        .take(2);
+    for (index, _) in letters {
+        let mut alternate = bytes.to_vec();
+        alternate[index] ^= b'a' ^ b'A';
+        let alternate = std::ffi::OsStr::from_bytes(&alternate);
+        match statat(root, alternate, flags) {
+            Ok(found) if (found.st_dev, found.st_ino) == identity => {
+                // Multiple links can represent distinct spellings in this
+                // directory. Try the next case variant before assuming folding.
+                if original.st_nlink == 1 {
+                    return LocalCase::FoldAscii;
+                }
+            }
+            Ok(_) | Err(Errno::NOENT) => {
+                // A manifest replaced during the probe cannot establish that
+                // this directory distinguishes the two spellings.
+                return if statat(root, name, flags)
+                    .is_ok_and(|found| (found.st_dev, found.st_ino) == identity)
+                {
+                    LocalCase::Sensitive
+                } else {
+                    LocalCase::DEFAULT
+                };
+            }
+            Err(_) => (),
+        }
+    }
+    LocalCase::DEFAULT
 }
 
 fn resolve_local<'a>(
@@ -300,4 +393,45 @@ fn resolve_local<'a>(
         path.push(name);
     }
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_case_policy_only_changes_the_alias_identity() {
+        for case in [LocalCase::Sensitive, LocalCase::FoldAscii] {
+            let source = Location::Local {
+                path: "manifest.mpd".into(),
+                case,
+            };
+            let bases = ["assets/".into()];
+            let upper = Reader::reference_id(&source, &bases, "Init.mp4").unwrap();
+            let lower = Reader::reference_id(&source, &bases, "init.mp4").unwrap();
+            assert_ne!(upper.resolved, lower.resolved);
+            assert_eq!(upper.alias == lower.alias, case == LocalCase::FoldAscii);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_aliases_follow_the_manifest_directory_case_behavior() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("manifest.mpd");
+        let alternate = directory.path().join("Manifest.mpd");
+        std::fs::write(&manifest, b"<MPD/>").unwrap();
+        std::fs::write(directory.path().join("Init.mp4"), []).unwrap();
+        let case_sensitive = !alternate.exists();
+        if case_sensitive {
+            std::fs::write(directory.path().join("init.mp4"), []).unwrap();
+            // Identical inode numbers for one alternate spelling alone do not
+            // establish case folding when both spellings can be hard links.
+            std::fs::hard_link(&manifest, &alternate).unwrap();
+        }
+        let (_, source) = Reader::local(&manifest, Stop::new()).unwrap();
+        let initialization = Reader::reference_key(&source, &[], "Init.mp4").unwrap();
+        let media = Reader::reference_key(&source, &[], "init.mp4").unwrap();
+        assert_eq!(initialization == media, !case_sensitive);
+    }
 }

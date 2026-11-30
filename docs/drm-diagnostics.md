@@ -14,14 +14,17 @@ The supported DASH shape is a static, single-Period MPD with a separate
 `SegmentTemplate@initialization`. Representation-level declarations are read
 with those from the enclosing AdaptationSet. HLS reads complete media playlists,
 directly or through a multivariant playlist, and uses `EXT-X-MAP` references and
-their byte ranges. A supported HLS initializer describes one media track.
+their byte ranges. A supported HLS initializer describes one media track. Mixed
+audio and video variants require separately referenced renditions. Variable
+substitution in HLS resource references is outside this scope.
 Multiple candidate sample descriptions, conflicting
 declarations, and initialization references that cannot be resolved contribute
 incomplete findings. The HLS check covers default fMP4 sample protection.
 
 Local references resolve within the manifest directory. HTTP(S) requests use the
-[fetch policy](usage.md#convert-a-url), including its origin and redirect
-rules. The HTTP server must support exact byte ranges for initialization files.
+[fetch policy](usage.md#convert-a-url) for origin admission and entrypoint
+redirects. Serve referenced HLS playlists and initialization files directly.
+Initialization reads require exact byte-range responses.
 The reader takes MP4 box headers, the `moov` box, and any top-level PSSH boxes
 within the initialization resource or declared range. It skips media payloads
 and follows manifest and initialization references only. It bounds manifest

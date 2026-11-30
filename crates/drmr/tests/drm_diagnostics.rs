@@ -61,6 +61,31 @@ fn dash_checks_initialization_without_media_tools_or_segment_reads() {
 }
 
 #[test]
+fn dash_withholds_success_if_another_initialization_sample_entry_has_unknown_protection() {
+    let root = drmr_core::native::private_tempdir().unwrap();
+    let manifest = root.path().join("source.mpd");
+    let mut bytes = include_bytes!("fixtures/bbb/cenc-iv8.mp4").to_vec();
+    let audio_kid: [u8; 16] = std::array::from_fn(|index| 0x30 + u8::try_from(index).unwrap());
+    let offset = bytes
+        .windows(audio_kid.len())
+        .position(|window| window == audio_kid)
+        .unwrap();
+    let box_type = &mut bytes[offset - 12..offset - 8];
+    assert_eq!(box_type, b"tenc");
+    box_type.copy_from_slice(b"free");
+    std::fs::write(root.path().join("init.mp4"), bytes).unwrap();
+    dash(&manifest, KID);
+    let output = drmr(&["verify", "--drm-only", "--json"], &manifest);
+    let result = report(&output);
+    assert_eq!(output.status.code(), Some(1), "{result}");
+    assert_eq!(result["status"], "incomplete");
+    assert_eq!(
+        result["tracks"][0]["findings"][0],
+        "initialization-sample-protection-unconfirmed"
+    );
+}
+
+#[test]
 fn analyze_normalizes_an_explicit_playready_guid_file_without_tools() {
     let root = drmr_core::native::private_tempdir().unwrap();
     let input = root.path().join("kid.bin");
@@ -300,10 +325,7 @@ fn hls_does_not_select_one_track_from_a_muxed_initializer() {
     let result = report(&output);
     assert_eq!(output.status.code(), Some(1), "{result}");
     assert_eq!(result["status"], "incomplete");
-    assert_eq!(
-        result["tracks"][0]["findings"][0],
-        "initialization-track-ambiguous"
-    );
+    assert_eq!(result["findings"][0], "hls-multiplexed-variant-unsupported");
 }
 
 #[test]

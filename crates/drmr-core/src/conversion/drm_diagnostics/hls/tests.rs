@@ -14,7 +14,7 @@ fn parse(bytes: &[u8]) -> Result<Playlist, &'static str> {
 }
 
 fn targets(playlist: &str) -> Vec<Target> {
-    let Playlist::Media(targets) = parse(playlist.as_bytes()).unwrap() else {
+    let Playlist::Media(targets, _) = parse(playlist.as_bytes()).unwrap() else {
         panic!("expected a media playlist");
     };
     targets
@@ -85,7 +85,7 @@ fn discovers_multivariant_video_and_audio_without_key_references() {
         video.m3u8?token=private\n\
         #EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\"\n\
         radio.m3u8?token=private\n";
-    let Playlist::Master(references) = parse(playlist).unwrap() else {
+    let Playlist::Master(references, _) = parse(playlist).unwrap() else {
         panic!("expected a multivariant playlist");
     };
     let [audio, video, radio] = references.as_slice() else {
@@ -102,10 +102,9 @@ fn discovers_multivariant_video_and_audio_without_key_references() {
 fn infers_variant_kind_only_from_positive_evidence() {
     let playlist = b"#EXTM3U\n\
         #EXT-X-STREAM-INF:BANDWIDTH=64000\nradio.m3u8\n\
-        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS=\"avc1.64001f,mp4a.40.2\"\ncombined.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS=\"hvc1.1.6.L93.B0\"\nvideo.m3u8\n\
         #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=0x360\nother.m3u8\n";
-    let Playlist::Master(references) = parse(playlist).unwrap() else {
+    let Playlist::Master(references, _) = parse(playlist).unwrap() else {
         panic!("expected a multivariant playlist");
     };
     assert_eq!(
@@ -113,13 +112,111 @@ fn infers_variant_kind_only_from_positive_evidence() {
             .iter()
             .map(|reference| reference.kind)
             .collect::<Vec<_>>(),
-        [
-            TrackKind::Unknown,
-            TrackKind::Unknown,
-            TrackKind::Video,
-            TrackKind::Unknown
-        ],
+        [TrackKind::Unknown, TrackKind::Video, TrackKind::Unknown],
     );
+}
+
+#[test]
+fn accepts_mixed_codecs_with_an_external_alternate_rendition_group() {
+    for (attribute, primary_kind, alternate_kind) in [
+        ("AUDIO", TrackKind::Video, TrackKind::Audio),
+        ("VIDEO", TrackKind::Audio, TrackKind::Video),
+    ] {
+        let playlist = format!(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.64001f,mp4a.40.2\",{attribute}=\"selected\"\nprimary.m3u8\n\
+             #EXT-X-MEDIA:TYPE={attribute},GROUP-ID=\"other\",NAME=\"Inline\"\n\
+             #EXT-X-MEDIA:TYPE={attribute},GROUP-ID=\"selected\",NAME=\"One\",URI=\"one.m3u8\"\n\
+             #EXT-X-MEDIA:TYPE={attribute},GROUP-ID=\"selected\",NAME=\"Two\",URI=\"sub/two.m3u8\"\n"
+        );
+        let Playlist::Master(references, _) = parse(playlist.as_bytes()).unwrap() else {
+            panic!("expected a multivariant playlist");
+        };
+        assert_eq!(
+            references
+                .iter()
+                .map(|reference| reference.kind)
+                .collect::<Vec<_>>(),
+            [primary_kind, alternate_kind, alternate_kind],
+        );
+    }
+}
+
+#[test]
+fn refuses_mixed_codecs_without_a_separate_owner_for_one_role() {
+    for (name, group, renditions) in [
+        ("no group", "", ""),
+        (
+            "another group",
+            ",AUDIO=\"selected\"",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"other\",NAME=\"Other\",URI=\"audio.m3u8\"\n",
+        ),
+        (
+            "aliases the primary URL",
+            ",AUDIO=\"selected\"",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"selected\",NAME=\"Same\",URI=\"sub/../primary.m3u8\"\n",
+        ),
+        (
+            "includes an inline rendition",
+            ",AUDIO=\"selected\"",
+            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"selected\",NAME=\"Inline\"\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"selected\",NAME=\"External\",URI=\"audio.m3u8\"\n",
+        ),
+        (
+            "unresolvable reference",
+            ",VIDEO=\"selected\"",
+            "#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"selected\",NAME=\"Unresolved\",URI=\"file:///unresolved.m3u8\"\n",
+        ),
+    ] {
+        let playlist = format!(
+            "#EXTM3U\n{renditions}\
+             #EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.64001f,mp4a.40.2\"{group}\nprimary.m3u8\n"
+        );
+        assert_eq!(
+            parse(playlist.as_bytes()).err(),
+            Some("hls-multiplexed-variant-unsupported"),
+            "{name}",
+        );
+    }
+}
+
+#[test]
+fn refuses_variable_dependent_playlists_before_identifying_any_reference() {
+    for body in [
+        "#EXT-X-STREAM-INF:BANDWIDTH=1\n{$asset}.m3u8\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"{$asset}\"\nprimary.m3u8\n",
+        "#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=1,URI=\"{$asset}.m3u8\"\n",
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Main\",URI=\"{$asset}.m3u8\"\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=1\nprimary.m3u8\n\
+         #EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"{$asset}.m3u8\"\n",
+        "#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"{$asset}.mp4\"\n\
+         #EXTINF:2,\nseg.m4s\n#EXT-X-ENDLIST\n",
+        "#EXT-X-MAP:URI=\"{$asset}.mp4\"\n#EXTINF:2,\nseg.m4s\n#EXT-X-ENDLIST\n",
+        "#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\n{$asset}.m4s\n#EXT-X-ENDLIST\n",
+    ] {
+        let playlist = format!("#EXTM3U\n#EXT-X-DEFINE:NAME=\"asset\",VALUE=\"name\"\n{body}");
+        let identified = std::cell::Cell::new(false);
+        let result = parse_with_reference_ids(playlist.as_bytes(), |_| {
+            identified.set(true);
+            None
+        });
+        assert!(matches!(
+            result,
+            Err("hls-variable-substitution-unsupported")
+        ));
+        assert!(!identified.get());
+    }
+}
+
+#[test]
+fn permits_variable_syntax_in_uninterpreted_titles_and_comments() {
+    let media = targets(
+        "#EXTM3U\n#EXT-X-DEFINE:NAME=\"asset\",VALUE=\"unused\"\n\
+         # description {$asset}\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,Title {$asset}\n\
+         seg.m4s\n#EXT-X-ENDLIST\n",
+    );
+    assert!(media[0].init.is_some());
+    assert_eq!(media[0].reason, None);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Playlist declarations and initialization references for finite HLS presentations.
 
-use super::{InitReference, Target, normalize_kid};
+use super::{InitReference, Target, normalize_kid, reader::ReferenceIdentity};
 use crate::{
     inspection::{MAX_MANIFEST_BYTES, Protection, TrackKind},
     m3u8::{Attributes, parse_attributes},
@@ -13,17 +13,52 @@ const MAX_REFERENCES: usize = 128;
 const MAX_KEY_FORMATS: usize = 64;
 const INVALID_PLAYLIST: &str = "hls-invalid-playlist";
 const INVALID_REFERENCE: &str = "hls-reference-unresolved";
+const VARIABLE_SUBSTITUTION: &str = "hls-variable-substitution-unsupported";
+const MULTIPLEXED_VARIANT: &str = "hls-multiplexed-variant-unsupported";
 const MISSING_MAP: &str = "hls-init-map-missing";
 const WHOLE_RESOURCE_ENCRYPTION: &str = "hls-whole-resource-encryption-unsupported";
 const NULL_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 type Range = (u64, u64);
 type ReferenceId = [u8; 32];
-type Identify<'a> = dyn Fn(&str) -> Option<ReferenceId> + 'a;
+type Identify<'a> = dyn Fn(&str) -> Option<ReferenceIdentity> + 'a;
 
 pub(super) enum Playlist {
-    Master(Vec<PlaylistRef>),
-    Media(Vec<Target>),
+    Master(Vec<PlaylistRef>, RoleReferences),
+    Media(Vec<Target>, RoleReferences),
+}
+
+#[derive(Default)]
+pub(super) struct RoleReferences {
+    keys: BTreeSet<ReferenceId>,
+    segments: BTreeMap<ReferenceId, Vec<Option<Range>>>,
+}
+
+impl RoleReferences {
+    pub(super) fn count(&self) -> usize {
+        self.keys.len() + self.segments.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub(super) fn initialization_conflict(
+        &self,
+        alias: &ReferenceId,
+        range: Option<Range>,
+    ) -> Option<&'static str> {
+        if self.keys.contains(alias) {
+            return Some("hls-init-reuses-key-uri");
+        }
+        let ranges = self.segments.get(alias)?;
+        let Some((start, end)) = range else {
+            return Some("hls-init-reuses-media-uri");
+        };
+        ranges
+            .iter()
+            .any(|range| {
+                range
+                    .is_none_or(|(media_start, media_end)| media_start <= end && start <= media_end)
+            })
+            .then_some("hls-init-overlaps-media-range")
+    }
 }
 
 pub(super) struct PlaylistRef {
@@ -77,10 +112,35 @@ fn attributes(value: &str) -> Result<Attributes, &'static str> {
 }
 
 fn usable_reference(value: &str) -> bool {
-    !value.is_empty() && !value.contains("{$") && !value.chars().any(char::is_control)
+    !value.is_empty() && !value.chars().any(char::is_control)
 }
 
-fn variant_kind(attrs: &Attributes) -> TrackKind {
+fn uses_variable_references(line: &str) -> bool {
+    let tag = tag_value(line).0;
+    (!line.starts_with('#')
+        || master_tag(tag)
+        || matches!(
+            tag,
+            "#EXT-X-KEY"
+                | "#EXT-X-MAP"
+                | "#EXT-X-PART"
+                | "#EXT-X-PRELOAD-HINT"
+                | "#EXT-X-RENDITION-REPORT"
+        ))
+        && line.contains("{$")
+}
+
+struct VariantGroups {
+    audio: Option<String>,
+    video: Option<String>,
+}
+
+enum VariantKind {
+    Single(TrackKind),
+    Mixed(VariantGroups),
+}
+
+fn variant_kind(attrs: &Attributes) -> VariantKind {
     let has_resolution = attrs
         .get("RESOLUTION")
         .and_then(|value| value.split_once('x'))
@@ -91,11 +151,11 @@ fn variant_kind(attrs: &Attributes) -> TrackKind {
             })
         });
     let Some(codecs) = attrs.get("CODECS") else {
-        return if has_resolution {
+        return VariantKind::Single(if has_resolution {
             TrackKind::Video
         } else {
             TrackKind::Unknown
-        };
+        });
     };
     let kinds = codecs.split(',').map(|codec| {
         let prefix = codec.trim().split('.').next().unwrap_or("");
@@ -107,11 +167,19 @@ fn variant_kind(attrs: &Attributes) -> TrackKind {
             _ => TrackKind::Unknown,
         }
     });
-    match common(kinds) {
+    if kinds.clone().any(|kind| kind == TrackKind::Audio)
+        && kinds.clone().any(|kind| kind == TrackKind::Video)
+    {
+        return VariantKind::Mixed(VariantGroups {
+            audio: attrs.get("AUDIO").map(str::to_owned),
+            video: attrs.get("VIDEO").map(str::to_owned),
+        });
+    }
+    VariantKind::Single(match common(kinds) {
         Some(TrackKind::Audio) if !has_resolution => TrackKind::Audio,
         Some(TrackKind::Video) => TrackKind::Video,
         _ => TrackKind::Unknown,
-    }
+    })
 }
 
 fn push_reference(
@@ -120,20 +188,89 @@ fn push_reference(
     line: usize,
     kind: TrackKind,
     identify: &Identify<'_>,
-) -> Result<(), &'static str> {
+) -> Result<usize, &'static str> {
     if !usable_reference(path) {
         return Err(INVALID_REFERENCE);
     }
     if refs.len() == MAX_REFERENCES {
         return Err("hls-reference-limit");
     }
+    let index = refs.len();
     refs.push(PlaylistRef {
         path: path.into(),
         line,
         kind,
-        identity: identify(path),
+        identity: identify(path).map(|item| item.alias),
     });
-    Ok(())
+    Ok(index)
+}
+
+type RenditionGroup = BTreeMap<String, Vec<Option<ReferenceId>>>;
+
+#[derive(Default)]
+struct Renditions {
+    audio: RenditionGroup,
+    video: RenditionGroup,
+}
+
+impl Renditions {
+    fn add(
+        &mut self,
+        attrs: &Attributes,
+        refs: &mut Vec<PlaylistRef>,
+        line: usize,
+        identify: &Identify<'_>,
+    ) -> Result<(), &'static str> {
+        let kind = match attrs.get("TYPE") {
+            Some("AUDIO") => TrackKind::Audio,
+            Some("VIDEO") => TrackKind::Video,
+            Some("SUBTITLES") => TrackKind::Text,
+            Some("CLOSED-CAPTIONS") => return Ok(()),
+            _ => return Err(INVALID_PLAYLIST),
+        };
+        let member = match attrs.get("URI") {
+            Some(path) => {
+                let index = push_reference(refs, path, line, kind, identify)?;
+                refs[index].identity
+            }
+            None if kind == TrackKind::Text => return Err(INVALID_REFERENCE),
+            None => None,
+        };
+        let groups = match kind {
+            TrackKind::Audio => &mut self.audio,
+            TrackKind::Video => &mut self.video,
+            _ => return Ok(()),
+        };
+        if let Some(name) = attrs.get("GROUP-ID") {
+            groups.entry(name.into()).or_default().push(member);
+        }
+        Ok(())
+    }
+
+    fn primary_kind(
+        &self,
+        groups: &VariantGroups,
+        identity: Option<ReferenceId>,
+    ) -> Result<TrackKind, &'static str> {
+        let identity = identity.ok_or(MULTIPLEXED_VARIANT)?;
+        let external = |renditions: &RenditionGroup, name: Option<&str>| {
+            name.and_then(|name| renditions.get(name))
+                .is_some_and(|members| {
+                    members
+                        .iter()
+                        .all(|member| member.is_some_and(|member| member != identity))
+                })
+        };
+        // A URI-less rendition is carried inside the primary media playlist.
+        match (
+            external(&self.audio, groups.audio.as_deref()),
+            external(&self.video, groups.video.as_deref()),
+        ) {
+            (true, false) => Ok(TrackKind::Video),
+            (false, true) => Ok(TrackKind::Audio),
+            _ => Err(MULTIPLEXED_VARIANT),
+        }
+    }
 }
 
 fn master<'a>(
@@ -142,6 +279,8 @@ fn master<'a>(
 ) -> Result<Playlist, &'static str> {
     let mut refs = Vec::new();
     let mut variant = None;
+    let mut renditions = Renditions::default();
+    let mut mixed_variants = Vec::new();
     let mut key_resources = BTreeSet::new();
     for (line_number, line) in lines {
         let (tag, value) = tag_value(line);
@@ -164,32 +303,37 @@ fn master<'a>(
             }
             "#EXT-X-I-FRAME-STREAM-INF" => {
                 let attrs = attributes(value)?;
+                if matches!(variant_kind(&attrs), VariantKind::Mixed(_)) {
+                    return Err(MULTIPLEXED_VARIANT);
+                }
                 let path = attrs.get("URI").ok_or(INVALID_REFERENCE)?;
                 push_reference(&mut refs, path, line_number, TrackKind::Video, identify)?;
             }
             "#EXT-X-MEDIA" => {
-                let attrs = attributes(value)?;
-                let kind = match attrs.get("TYPE") {
-                    Some("AUDIO") => TrackKind::Audio,
-                    Some("VIDEO") => TrackKind::Video,
-                    Some("SUBTITLES") => TrackKind::Text,
-                    Some("CLOSED-CAPTIONS") => continue,
-                    _ => return Err(INVALID_PLAYLIST),
-                };
-                match attrs.get("URI") {
-                    Some(path) => push_reference(&mut refs, path, line_number, kind, identify)?,
-                    None if kind == TrackKind::Text => return Err(INVALID_REFERENCE),
-                    None => {}
-                }
+                renditions.add(&attributes(value)?, &mut refs, line_number, identify)?;
             }
             "#EXT-X-SESSION-KEY" => {
                 if let Some(identity) = attributes(value)?.get("URI").and_then(identify) {
-                    key_resources.insert(identity);
+                    key_resources.insert(identity.alias);
                 }
             }
             _ if !line.starts_with('#') => {
-                let kind = variant.take().ok_or("hls-ambiguous-playlist")?;
-                push_reference(&mut refs, line, line_number, kind, identify)?;
+                let variant = variant.take().ok_or("hls-ambiguous-playlist")?;
+                match variant {
+                    VariantKind::Single(kind) => {
+                        push_reference(&mut refs, line, line_number, kind, identify)?;
+                    }
+                    VariantKind::Mixed(groups) => {
+                        let index = push_reference(
+                            &mut refs,
+                            line,
+                            line_number,
+                            TrackKind::Unknown,
+                            identify,
+                        )?;
+                        mixed_variants.push((index, groups));
+                    }
+                }
             }
             _ => {}
         }
@@ -204,7 +348,17 @@ fn master<'a>(
     {
         return Err("hls-playlist-reuses-key-uri");
     }
-    Ok(Playlist::Master(refs))
+    for (index, groups) in mixed_variants {
+        let reference = &mut refs[index];
+        reference.kind = renditions.primary_kind(&groups, reference.identity)?;
+    }
+    Ok(Playlist::Master(
+        refs,
+        RoleReferences {
+            keys: key_resources,
+            segments: BTreeMap::new(),
+        },
+    ))
 }
 
 fn system_id(format: &str) -> Option<String> {
@@ -369,11 +523,7 @@ impl Association {
         }
     }
 
-    fn target(
-        self,
-        media_ranges: &BTreeMap<ReferenceId, Vec<Option<Range>>>,
-        key_resources: &BTreeSet<ReferenceId>,
-    ) -> Option<Target> {
+    fn target(self, resources: &RoleReferences) -> Option<Target> {
         let mut declaration = self.at_segments?;
         if let Some(at_map) = self.at_map {
             if at_map.scheme != Some(Protection::Clear) && at_map.scheme != declaration.scheme {
@@ -394,21 +544,7 @@ impl Association {
             if declaration.whole_resource {
                 return Some(WHOLE_RESOURCE_ENCRYPTION);
             }
-            if key_resources.contains(&init.identity) {
-                return Some("hls-init-reuses-key-uri");
-            }
-            let ranges = media_ranges.get(&init.identity)?;
-            let Some((start, end)) = init.reference.range else {
-                return Some("hls-init-reuses-media-uri");
-            };
-            ranges
-                .iter()
-                .any(|range| {
-                    range.is_none_or(|(media_start, media_end)| {
-                        media_start <= end && start <= media_end
-                    })
-                })
-                .then_some("hls-init-overlaps-media-range")
+            resources.initialization_conflict(&init.identity.alias, init.reference.range)
         });
         let (kid, kid_reason) = declaration.kid.report(declaration.scheme);
         Some(Target {
@@ -435,7 +571,7 @@ fn bounded_range(value: &str, previous_end: Option<u128>) -> Option<Range> {
 }
 
 struct Initialization {
-    identity: ReferenceId,
+    identity: ReferenceIdentity,
     reference: InitReference,
 }
 
@@ -466,10 +602,9 @@ struct Media<'a> {
     current: Option<usize>,
     pending_map: Option<(usize, Declaration)>,
     keys: BTreeMap<String, Key>,
-    key_resources: BTreeSet<ReferenceId>,
+    resources: RoleReferences,
     systems: BTreeSet<String>,
     key_line: usize,
-    segment_ranges: BTreeMap<ReferenceId, Vec<Option<Range>>>,
     previous_media_range: Option<(ReferenceId, u128)>,
     pending_range: Option<&'a str>,
     pending_duration: bool,
@@ -523,7 +658,7 @@ impl<'a> Media<'a> {
             system,
         };
         if let Some(identity) = identify(uri) {
-            self.key_resources.insert(identity);
+            self.resources.keys.insert(identity.alias);
         }
         self.keys.insert(format.into(), key);
         Ok(())
@@ -549,7 +684,8 @@ impl<'a> Media<'a> {
         let existing = init.as_ref().ok().and_then(|init| {
             self.groups.iter().position(|group| {
                 group.init.as_ref().is_some_and(|known| {
-                    known.identity == init.identity && known.reference.range == init.reference.range
+                    known.identity.resolved == init.identity.resolved
+                        && known.reference.range == init.reference.range
                 })
             })
         });
@@ -575,16 +711,21 @@ impl<'a> Media<'a> {
             return Err(INVALID_PLAYLIST);
         }
         let resource_id = identify(path);
+        let resolved = resource_id.map(|item| item.resolved);
         let previous_end = self
             .previous_media_range
-            .and_then(|(previous, end)| (Some(previous) == resource_id).then_some(end));
+            .and_then(|(previous, end)| (Some(previous) == resolved).then_some(end));
         let range = self
             .pending_range
             .take()
             .and_then(|value| bounded_range(value, previous_end));
-        self.previous_media_range = resource_id.zip(range.map(|(_, end)| u128::from(end) + 1));
+        self.previous_media_range = resolved.zip(range.map(|(_, end)| u128::from(end) + 1));
         if let Some(id) = resource_id {
-            self.segment_ranges.entry(id).or_default().push(range);
+            self.resources
+                .segments
+                .entry(id.alias)
+                .or_default()
+                .push(range);
         }
 
         let index = match self.current {
@@ -632,11 +773,8 @@ impl<'a> Media<'a> {
                 }
                 self.pending_duration = true;
             }
-            "#EXT-X-BYTERANGE" => {
-                if self.pending_range.replace(value).is_some() {
-                    return Err(INVALID_PLAYLIST);
-                }
-            }
+            "#EXT-X-BYTERANGE" if self.pending_range.is_some() => return Err(INVALID_PLAYLIST),
+            "#EXT-X-BYTERANGE" => self.pending_range = Some(value),
             "#EXT-X-PART" | "#EXT-X-PRELOAD-HINT" | "#EXT-X-SKIP" => {
                 return Err("hls-partial-playlist-unsupported");
             }
@@ -656,7 +794,7 @@ impl<'a> Media<'a> {
         let targets: Vec<_> = self
             .groups
             .into_iter()
-            .filter_map(|group| group.target(&self.segment_ranges, &self.key_resources))
+            .filter_map(|group| group.target(&self.resources))
             .enumerate()
             .map(|(i, mut target)| {
                 target.label = format!("hls-init-{}", i + 1);
@@ -666,14 +804,14 @@ impl<'a> Media<'a> {
         if targets.is_empty() {
             return Err(INVALID_PLAYLIST);
         }
-        Ok(Playlist::Media(targets))
+        Ok(Playlist::Media(targets, self.resources))
     }
 }
 
-/// Resolve document-relative, fetchable references to comparison-only identities.
+/// Resolve fetchable references for exact reuse and conservative cross-role checks.
 pub(super) fn parse_with_reference_ids(
     bytes: &[u8],
-    identify: impl Fn(&str) -> Option<ReferenceId>,
+    identify: impl Fn(&str) -> Option<ReferenceIdentity>,
 ) -> Result<Playlist, &'static str> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("manifest-size-limit");
@@ -694,6 +832,12 @@ pub(super) fn parse_with_reference_ids(
         .enumerate()
         .map(|(index, line)| (index + 2, line.trim()))
         .filter(|(_, line)| !line.is_empty());
+    if lines
+        .clone()
+        .any(|(_, line)| uses_variable_references(line))
+    {
+        return Err(VARIABLE_SUBSTITUTION);
+    }
     if lines.clone().any(|(_, line)| master_tag(tag_value(line).0)) {
         return master(lines, &identify);
     }

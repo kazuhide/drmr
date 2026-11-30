@@ -465,7 +465,13 @@ mod tests {
     use super::*;
 
     fn targets(bytes: &[u8]) -> Result<Vec<Target>, &'static str> {
-        targets_in(bytes, &Location::Local("manifest.mpd".into()))
+        targets_in(
+            bytes,
+            &Location::Local {
+                path: "manifest.mpd".into(),
+                case: super::super::reader::LocalCase::Sensitive,
+            },
+        )
     }
 
     const KID: &str = "11112222-3333-4444-AAAA-555566667777";

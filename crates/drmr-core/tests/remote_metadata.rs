@@ -349,6 +349,94 @@ fn drm_url_diagnostics_do_not_read_dash_initializers_that_alias_media() {
 }
 
 #[test]
+fn drm_url_diagnostics_keep_distinct_initializers_with_the_same_conservative_alias() {
+    let playlist = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"inits/part.mp4\"\n#EXTINF:2,\na.m4s\n#EXT-X-MAP:URI=\"inits%2Fpart.mp4\"\n#EXTINF:2,\nb.m4s\n#EXT-X-ENDLIST\n";
+    let server = Server::new(
+        BTreeMap::from([
+            ("/entry", Body::Bytes(playlist.to_vec())),
+            ("/inits/part.mp4", Body::Bytes(movie())),
+            ("/inits%2Fpart.mp4", Body::Bytes(atom(*b"free", &[0; 8]))),
+        ]),
+        true,
+        false,
+    );
+    let report = converter(Stop::new(), Arc::new(Collector::default()))
+        .verify_drm_url(&server.url(), &policy())
+        .unwrap();
+    assert_eq!(report.status.as_str(), "incomplete");
+    assert_eq!(report.tracks.len(), 2);
+    assert!(report.tracks[0].initialization.is_some());
+    assert!(report.tracks[1].initialization.is_none());
+    assert!(
+        server
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(target, _)| target == "/inits%2Fpart.mp4")
+    );
+}
+
+#[test]
+fn drm_url_diagnostics_check_initializer_roles_across_hls_playlists() {
+    let master = b"#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"./session.mp4\"\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200\nb.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=300\nc.m3u8\n";
+    let playlist = |map, segment| {
+        Body::Bytes(format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"{map}\"\n#EXTINF:2,\n{segment}\n#EXT-X-ENDLIST\n"
+    ).into_bytes())
+    };
+    let server = Server::new(
+        BTreeMap::from([
+            ("/entry", Body::Bytes(master.to_vec())),
+            ("/a.m3u8", playlist("session.mp4", "a.m4s")),
+            ("/b.m3u8", playlist("shared.mp4", "b.m4s")),
+            ("/c.m3u8", playlist("independent.mp4", "./shared.mp4")),
+            ("/independent.mp4", Body::Bytes(movie())),
+        ]),
+        true,
+        false,
+    );
+    let report = converter(Stop::new(), Arc::new(Collector::default()))
+        .verify_drm_url(&server.url(), &policy())
+        .unwrap();
+    assert_eq!(report.status.as_str(), "incomplete");
+    assert_eq!(report.tracks[0].findings[0], "hls-init-reuses-key-uri");
+    assert_eq!(report.tracks[1].findings[0], "hls-init-reuses-media-uri");
+    assert!(report.tracks[2].initialization.is_some());
+    let calls = server.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .all(|(target, _)| !matches!(target.as_str(), "/session.mp4" | "/shared.mp4"))
+    );
+}
+
+#[test]
+fn drm_url_diagnostics_stop_before_initializers_if_child_key_variables_are_unresolved() {
+    let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200\nb.m3u8\n";
+    let first = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\na.m4s\n#EXT-X-ENDLIST\n";
+    let second = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"key\",VALUE=\"init.mp4\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"{$key}\"\n#EXT-X-MAP:URI=\"other.mp4\"\n#EXTINF:2,\nb.m4s\n#EXT-X-ENDLIST\n";
+    let server = Server::new(
+        BTreeMap::from([
+            ("/entry", Body::Bytes(master.to_vec())),
+            ("/a.m3u8", Body::Bytes(first.to_vec())),
+            ("/b.m3u8", Body::Bytes(second.to_vec())),
+        ]),
+        true,
+        false,
+    );
+    let report = converter(Stop::new(), Arc::new(Collector::default()))
+        .verify_drm_url(&server.url(), &policy())
+        .unwrap();
+    assert_eq!(report.status.as_str(), "incomplete");
+    assert_eq!(report.findings, ["hls-variable-substitution-unsupported"]);
+    let calls = server.calls.lock().unwrap();
+    assert!(calls.iter().all(|(target, _)| {
+        target.starts_with("/entry?") || matches!(target.as_str(), "/a.m3u8" | "/b.m3u8")
+    }));
+}
+
+#[test]
 fn drm_url_diagnostics_include_and_validate_top_level_pssh() {
     let playlist = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nprivate-segment.m4s\n#EXT-X-ENDLIST\n";
     let system_id: [u8; 16] = [
