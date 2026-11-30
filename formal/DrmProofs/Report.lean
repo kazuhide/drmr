@@ -11,9 +11,16 @@ private structure Signaling where
   scheme : Option String
   keyIds : List String
 
+private def canonicalKid (value : String) : Bool :=
+  let fields := value.splitOn "-"
+  fields.map String.length == [8, 4, 4, 4, 12] &&
+    fields.all (fun field => field.toList.all ("0123456789abcdef".toList.contains ·))
+
 private def signaling (value : Json) : Except String Signaling := do
   let scheme ← value.getObjValAs? (Option String) "scheme"
   let keyIds ← value.getObjValAs? (List String) "key_ids"
+  unless keyIds.all canonicalKid do
+    throw "invalid KID spelling"
   return ⟨scheme, keyIds⟩
 
 private def knownScheme (scheme : Option String) : Option String :=
@@ -43,6 +50,8 @@ private def trackFacts (track : Json) : Except String TrackFacts := do
     | .null => pure (Check.unchecked, Check.unchecked)
     | value => do
       let observed ← signaling value
+      if observed.keyIds.contains "00000000-0000-0000-0000-000000000000" then
+        throw "invalid observed KID"
       let scheme := compareObserved (knownScheme declaration.scheme) (knownScheme observed.scheme)
       let kid := if declaration.scheme == some "clear" && observed.scheme == some "clear"
           && declaration.keyIds.isEmpty then

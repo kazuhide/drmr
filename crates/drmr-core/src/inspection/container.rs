@@ -333,14 +333,14 @@ fn check_sample_description(bytes: &[u8], stsd: &Mp4Box) -> Result<(), Inspectio
             return Err(InspectionError("initialization-sample-entry-incomplete"));
         }
         if let Some(sinf) = unique_child(entry, *b"sinf")? {
-            let wrapper = entry.kind();
-            let original: Option<FourCc> = unique_child(sinf, *b"frma")?
-                .map(|item| item.header.payload(bytes).try_into().map_err(|_| invalid))
-                .transpose()?;
-            if (matches!(&wrapper, b"encv" | b"enca")
-                && !original.is_some_and(|format| {
-                    !matches!(&format, b"encv" | b"enca") && kind(format) == kind(wrapper)
-                }))
+            let original = unique_child(sinf, *b"frma")?.ok_or(invalid)?;
+            let format: FourCc = original
+                .header
+                .payload(bytes)
+                .try_into()
+                .map_err(|_| invalid)?;
+            if matches!(&format, b"encv" | b"enca")
+                || kind(format) != kind(entry.kind())
                 || unique_child(sinf, *b"schm")?
                     .is_some_and(|item| !valid_scheme_box(item.header.payload(bytes)))
             {

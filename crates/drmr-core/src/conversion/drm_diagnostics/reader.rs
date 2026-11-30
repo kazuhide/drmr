@@ -314,26 +314,55 @@ fn validate_reference(value: &str) -> Result<(), ConversionError> {
 
 #[cfg(target_os = "macos")]
 fn manifest_case(root: &File, name: &std::ffi::OsStr) -> LocalCase {
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::fd::AsFd as _;
 
-    probe_case(root, name)
-        .or_else(|| {
-            rustix::fs::Dir::read_from(root)
-                .ok()?
-                .take(64)
-                .filter_map(Result::ok)
-                .find_map(|entry| {
-                    probe_case(
-                        root,
-                        std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()),
-                    )
-                })
-        })
+    const MAX_DIRECTORY_DEPTH: usize = 8;
+    let mut remaining_entries = 64;
+    probe_case(root.as_fd(), name)
+        .or_else(|| probe_directory_case(root.as_fd(), &mut remaining_entries, MAX_DIRECTORY_DEPTH))
         .unwrap_or(LocalCase::DEFAULT)
 }
 
 #[cfg(target_os = "macos")]
-fn probe_case(root: &File, name: &std::ffi::OsStr) -> Option<LocalCase> {
+fn probe_directory_case(
+    root: std::os::fd::BorrowedFd<'_>,
+    remaining: &mut usize,
+    depth: usize,
+) -> Option<LocalCase> {
+    use rustix::fs::{Dir, FileType, Mode, OFlags, fstat, openat};
+    use std::os::{fd::AsFd as _, unix::ffi::OsStrExt as _};
+
+    let device = fstat(root).ok()?.st_dev;
+    for entry in Dir::read_from(root).ok()? {
+        *remaining = remaining.checked_sub(1)?;
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        if let Some(case) = probe_case(root, std::ffi::OsStr::from_bytes(name.to_bytes())) {
+            return Some(case);
+        }
+        // A numeric package directory can contain the first usable sample name.
+        if depth > 0
+            && entry.file_type() == FileType::Directory
+            && let Ok(child) = openat(
+                root,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            && fstat(&child).is_ok_and(|stat| stat.st_dev == device)
+            && let Some(case) = probe_directory_case(child.as_fd(), remaining, depth - 1)
+        {
+            return Some(case);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn probe_case(root: std::os::fd::BorrowedFd<'_>, name: &std::ffi::OsStr) -> Option<LocalCase> {
     use rustix::fs::{AtFlags, statat};
     use rustix::io::Errno;
     use std::os::unix::ffi::OsStrExt as _;
@@ -460,6 +489,22 @@ mod tests {
         let (_, source) = Reader::local(&manifest, Stop::new()).unwrap();
         let initialization = Reader::reference_key(&source, &[], "Init.mp4").unwrap();
         let media = Reader::reference_key(&source, &[], "init.mp4").unwrap();
+        assert_eq!(initialization == media, !case_sensitive);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn local_aliases_probe_numeric_directories_when_the_root_has_no_ascii_case() {
+        let directory = tempfile::tempdir().unwrap();
+        let manifest = directory.path().join("123");
+        let resource_dir = directory.path().join("1").join("2");
+        std::fs::write(&manifest, b"<MPD/>").unwrap();
+        std::fs::create_dir_all(&resource_dir).unwrap();
+        std::fs::write(resource_dir.join("Init.mp4"), []).unwrap();
+        let case_sensitive = !resource_dir.join("init.mp4").exists();
+        let (_, source) = Reader::local(&manifest, Stop::new()).unwrap();
+        let initialization = Reader::reference_key(&source, &[], "1/2/Init.mp4").unwrap();
+        let media = Reader::reference_key(&source, &[], "1/2/init.mp4").unwrap();
         assert_eq!(initialization == media, !case_sensitive);
     }
 }

@@ -26,6 +26,8 @@ incomplete findings. The HLS check covers default fMP4 sample protection.
 Local references resolve within the manifest directory. HTTP(S) requests use the
 [fetch policy](usage.md#convert-a-url) for origin admission and entrypoint
 redirects. Serve referenced HLS playlists and initialization files directly.
+If a bounded filesystem probe on macOS cannot establish case sensitivity,
+alternate ASCII case spellings are treated as potential aliases.
 Initialization reads require exact byte-range responses.
 The reader takes MP4 box headers, the `moov` box, and any top-level PSSH boxes
 within the initialization resource or declared range. It skips media payloads

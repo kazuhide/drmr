@@ -129,15 +129,18 @@ fn diagnostic_requires_original_format_for_a_protected_sample_entry() {
         *b"sinf",
         &[scheme(*b"cenc"), container(*b"schi", &[encryption(1)])],
     );
-    let bytes = movie(&sample_entry(&[protection]), 1);
-    assert_eq!(
-        inspect_metadata(&bytes).unwrap().protection,
-        Protection::Cenc
-    );
-    assert_eq!(
-        inspect_drm_initialization(&bytes),
-        Err(InspectionError("initialization-sample-protection-invalid"))
-    );
+    for kind in [*b"encv", *b"avc1"] {
+        let entry = atom(kind, &[&[0; 78], protection.as_slice()].concat());
+        let bytes = movie(&entry, 1);
+        assert_eq!(
+            inspect_metadata(&bytes).unwrap().protection,
+            Protection::Cenc
+        );
+        assert_eq!(
+            inspect_drm_initialization(&bytes),
+            Err(InspectionError("initialization-sample-protection-invalid"))
+        );
+    }
 }
 
 #[test]

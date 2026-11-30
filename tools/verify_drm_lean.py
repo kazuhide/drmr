@@ -68,14 +68,22 @@ def check_reports(directory):
     manifest.write_text(MPD.format(kid=DASH_KID), encoding="utf-8")
     check_report(manifest, report, "consistent", 0)
 
-    valid = json.loads(report.read_bytes())
+    original = report.read_bytes()
+    valid = json.loads(original)
     for field, value in [("status", "incomplete"), ("media_verified", True)]:
         report.write_text(json.dumps({**valid, field: value}), encoding="utf-8")
         lean_output("report", str(report), expected_exit=2)
     valid["tracks"][0]["key_id_check"] = "mismatch"
     report.write_text(json.dumps(valid), encoding="utf-8")
     lean_output("report", str(report), expected_exit=2)
-    print("Lean report check: refused 3 contradictory reports", flush=True)
+
+    for kid in ("", "00000000-0000-0000-0000-000000000000"):
+        invalid = json.loads(original)
+        for section in ("declaration", "initialization"):
+            invalid["tracks"][0][section]["key_ids"] = [kid]
+        report.write_text(json.dumps(invalid), encoding="utf-8")
+        lean_output("report", str(report), expected_exit=2)
+    print("Lean report check: refused 5 invalid or contradictory reports", flush=True)
 
     manifest.write_text(MPD.format(kid="11111111-1111-1111-1111-111111111111"),
                         encoding="utf-8")
