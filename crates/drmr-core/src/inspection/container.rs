@@ -2,9 +2,9 @@
 
 use super::{
     Evidence, Finding, InputFormat, Inspection, InspectionError, Pattern, Protection, Track,
-    TrackKind,
+    TrackKind, drm_data,
 };
-use crate::mp4::{self, SampleEntry};
+use crate::mp4::{self, FourCc, Mp4Box, SampleEntry};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -14,16 +14,40 @@ const MAX_TOP_LEVEL_BOXES: usize = 100_000;
 // Keep the tree, sample descriptions and report within the metadata memory claim.
 const MAX_METADATA_BOXES: usize = 16_384;
 
+#[cfg(test)]
+mod tests;
+
 fn metadata_bytes(path: &Path) -> Result<Vec<u8>, InspectionError> {
     let file = File::open(path).map_err(|_| InspectionError("input-unreadable"))?;
     movie_bytes(file, None, MAX_METADATA_BYTES, MAX_TOP_LEVEL_BOXES)
 }
 
 pub(crate) fn movie_bytes(
+    file: File,
+    range: Option<(u64, u64)>,
+    max_bytes: u64,
+    max_boxes: usize,
+) -> Result<Vec<u8>, InspectionError> {
+    selected_metadata_bytes(file, range, max_bytes, max_boxes, None)
+}
+
+/// Read the movie box and top-level PSSH boxes in source order.
+/// Charge each selected box before reading its payload.
+pub(crate) fn drm_initialization_bytes(
+    file: File,
+    range: Option<(u64, u64)>,
+    remaining: &mut u64,
+    max_boxes: usize,
+) -> Result<Vec<u8>, InspectionError> {
+    selected_metadata_bytes(file, range, MAX_METADATA_BYTES, max_boxes, Some(remaining))
+}
+
+fn selected_metadata_bytes(
     mut file: File,
     range: Option<(u64, u64)>,
     max_bytes: u64,
     max_boxes: usize,
+    mut shared_budget: Option<&mut u64>,
 ) -> Result<Vec<u8>, InspectionError> {
     let length = file
         .metadata()
@@ -39,6 +63,7 @@ pub(crate) fn movie_bytes(
     };
     file.seek(SeekFrom::Start(position))
         .map_err(|_| InspectionError("input-unreadable"))?;
+    let max_bytes = max_bytes.min(MAX_METADATA_BYTES);
     let mut bytes = Vec::new();
     let mut moov_count = 0;
     let mut count = 0;
@@ -78,10 +103,16 @@ pub(crate) fn movie_bytes(
             if moov_count > 1 {
                 return Err(InspectionError("multiple-mp4-movie-boxes"));
             }
-            if size > max_bytes.min(MAX_METADATA_BYTES) {
-                return Err(InspectionError("mp4-metadata-size-limit"));
+        }
+        if kind == b"moov" || (shared_budget.is_some() && kind == b"pssh") {
+            let limit = InspectionError("mp4-metadata-size-limit");
+            if size > max_bytes - bytes.len() as u64 {
+                return Err(limit);
             }
-            // A size-zero movie extends to EOF; give the standalone metadata its exact size.
+            if let Some(remaining) = shared_budget.as_deref_mut() {
+                *remaining = remaining.checked_sub(size).ok_or(limit)?;
+            }
+            // Preserve the box extent when size zero refers to the end of the selected range.
             if size32 == 0 {
                 header[..4]
                     .copy_from_slice(&u32::try_from(size).expect("bounded size").to_be_bytes());
@@ -152,6 +183,18 @@ pub(super) fn inspect_mp4(path: &Path) -> Result<Inspection, InspectionError> {
 }
 
 pub(super) fn inspect_metadata(bytes: &[u8]) -> Result<Inspection, InspectionError> {
+    inspect_metadata_with_checks(bytes, false)
+}
+
+/// Inspect retained initialization boxes, requiring unambiguous protection fields.
+pub(crate) fn inspect_drm_initialization(bytes: &[u8]) -> Result<Inspection, InspectionError> {
+    inspect_metadata_with_checks(bytes, true)
+}
+
+fn inspect_metadata_with_checks(
+    bytes: &[u8],
+    strict_initialization: bool,
+) -> Result<Inspection, InspectionError> {
     if bytes.len() as u64 > MAX_METADATA_BYTES {
         return Err(InspectionError("mp4-metadata-size-limit"));
     }
@@ -162,18 +205,23 @@ pub(super) fn inspect_metadata(bytes: &[u8]) -> Result<Inspection, InspectionErr
             "invalid-mp4-metadata"
         })
     })?;
+    let walked = mp4::walk(&boxes);
+    let descriptions = walked
+        .iter()
+        .copied()
+        .filter(|item| item.kind() == *b"stsd");
+    if strict_initialization {
+        for description in descriptions.clone() {
+            check_sample_description(bytes, description)?;
+        }
+    }
     let entries = mp4::sample_entries_from_boxes(bytes, &boxes);
     if entries.is_empty() {
         return Err(InspectionError("mp4-sample-descriptions-missing"));
     }
-    let walked = mp4::walk(&boxes);
-    let descriptions: Vec<_> = walked
-        .iter()
-        .filter(|item| item.kind() == *b"stsd")
-        .flat_map(|item| item.children.iter())
-        .collect();
     let mut findings = vec![Finding::new("media-samples-not-verified")];
     let mut tracks = Vec::new();
+    let descriptions = descriptions.flat_map(|item| &item.children);
     for (index, (entry, raw)) in entries.iter().zip(descriptions).enumerate() {
         let protected = protection(
             entry,
@@ -201,12 +249,21 @@ pub(super) fn inspect_metadata(bytes: &[u8]) -> Result<Inspection, InspectionErr
     }
     let mut systems = Vec::new();
     for item in walked.iter().filter(|item| item.kind() == *b"pssh") {
-        match mp4::Pssh::parse(item.header.payload(bytes)) {
+        let payload = item.header.payload(bytes);
+        let pssh = if strict_initialization {
+            drm_data::parse_pssh_payload(payload)
+        } else {
+            mp4::Pssh::parse(payload)
+        };
+        match pssh {
             Some(pssh) => systems.push(match pssh.system_id {
                 crate::playready::WIDEVINE_SYSTEM_ID => "widevine".into(),
                 crate::playready::PLAYREADY_SYSTEM_ID => "playready".into(),
                 value => hex::encode(value),
             }),
+            None if strict_initialization => {
+                return Err(InspectionError("initialization-pssh-invalid"));
+            }
             None => findings.push(Finding::new("invalid-pssh")),
         }
     }
@@ -224,4 +281,39 @@ pub(super) fn inspect_metadata(bytes: &[u8]) -> Result<Inspection, InspectionErr
         findings,
     )
     .with_details(super::PeriodCount::not_applicable()))
+}
+
+fn check_sample_description(bytes: &[u8], stsd: &Mp4Box) -> Result<(), InspectionError> {
+    let declared = stsd
+        .header
+        .payload(bytes)
+        .get(4..8)
+        .and_then(|field| field.try_into().ok())
+        .map(u32::from_be_bytes);
+    if declared != u32::try_from(stsd.children.len()).ok() {
+        return Err(InspectionError(
+            "initialization-sample-description-count-invalid",
+        ));
+    }
+    for entry in &stsd.children {
+        if let Some(sinf) = unique_child(entry, *b"sinf")? {
+            unique_child(sinf, *b"frma")?;
+            unique_child(sinf, *b"schm")?;
+            if let Some(schi) = unique_child(sinf, *b"schi")? {
+                unique_child(schi, *b"tenc")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unique_child(parent: &Mp4Box, kind: FourCc) -> Result<Option<&Mp4Box>, InspectionError> {
+    let mut children = parent.children.iter().filter(|child| child.kind() == kind);
+    let found = children.next();
+    if children.next().is_some() {
+        return Err(InspectionError(
+            "initialization-sample-protection-ambiguous",
+        ));
+    }
+    Ok(found)
 }

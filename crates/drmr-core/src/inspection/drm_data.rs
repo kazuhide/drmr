@@ -224,8 +224,11 @@ fn parse_pssh(bytes: &[u8]) -> Option<mp4::Pssh> {
     if header.kind != *b"pssh" {
         return None;
     }
+    parse_pssh_payload(header.payload(bytes))
+}
+
+pub(super) fn parse_pssh_payload(payload: &[u8]) -> Option<mp4::Pssh> {
     // Enforce version, reserved flags and exact payload length before using the MP4 reader.
-    let payload = header.payload(bytes);
     let data_length_offset = match payload.first_chunk::<4>()? {
         [0, 0, 0, 0] => 20,
         [1, 0, 0, 0] => {

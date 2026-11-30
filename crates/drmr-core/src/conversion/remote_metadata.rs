@@ -309,7 +309,7 @@ impl Remote<'_> {
     }
     fn movie(&mut self, probe: MetadataRead) -> Result<Inspection, ConversionError> {
         let total = probe.total.ok_or(INVALID)?;
-        let bytes = self.movie_bytes(probe, 0, total, 100_000, MAX_METADATA)?;
+        let bytes = self.movie_bytes(probe, 0, total, 100_000, MAX_METADATA, false)?;
         inspection::inspect_mp4_metadata(&bytes).map_err(|e| ConversionError(e.0))
     }
 
@@ -317,7 +317,7 @@ impl Remote<'_> {
         &mut self,
         url: &str,
         bounds: Option<(u64, u64)>,
-        max_movie_bytes: u64,
+        max_metadata_bytes: u64,
     ) -> Result<Vec<u8>, ConversionError> {
         let offset = bounds.map_or(0, |(first, _)| first);
         if bounds.is_some_and(|(first, last)| last.checked_sub(first).is_none_or(|n| n < 7)) {
@@ -335,7 +335,14 @@ impl Remote<'_> {
             Some(_) => return Err(INVALID),
             None => total,
         };
-        self.movie_bytes(probe, offset, end, 128, max_movie_bytes.min(MAX_METADATA))
+        self.movie_bytes(
+            probe,
+            offset,
+            end,
+            128,
+            max_metadata_bytes.min(MAX_METADATA),
+            true,
+        )
     }
 
     fn movie_bytes(
@@ -344,12 +351,14 @@ impl Remote<'_> {
         start: u64,
         end: u64,
         max_boxes: usize,
-        max_movie_bytes: u64,
+        max_metadata_bytes: u64,
+        include_top_level_pssh: bool,
     ) -> Result<Vec<u8>, ConversionError> {
         let total = probe.total.ok_or(INVALID)?;
         let url = probe.effective;
         let mut position = start;
-        let mut movie = None;
+        let mut metadata = Vec::new();
+        let mut has_movie = false;
         let mut boxes = 0;
         while position < end {
             boxes += 1;
@@ -377,8 +386,15 @@ impl Remote<'_> {
             if size < header || size > end - position {
                 return Err(INVALID);
             }
-            if &fixed[4..8] == b"moov" {
-                if movie.is_some() || size > max_movie_bytes {
+            let kind = &fixed[4..8];
+            if kind == b"moov" {
+                if has_movie {
+                    return Err(INVALID);
+                }
+                has_movie = true;
+            }
+            if kind == b"moov" || (include_top_level_pssh && kind == b"pssh") {
+                if size > max_metadata_bytes - metadata.len() as u64 {
                     return Err(INVALID);
                 }
                 let mut bytes = self.range(&url, total, position, size)?;
@@ -394,10 +410,14 @@ impl Remote<'_> {
                     bytes[..4]
                         .copy_from_slice(&u32::try_from(size).map_err(|_| INVALID)?.to_be_bytes());
                 }
-                movie = Some(bytes);
+                if metadata.is_empty() {
+                    metadata = bytes;
+                } else {
+                    metadata.append(&mut bytes);
+                }
             }
             position = position.checked_add(size).ok_or(INVALID)?;
         }
-        movie.ok_or(INVALID)
+        has_movie.then_some(metadata).ok_or(INVALID)
     }
 }
