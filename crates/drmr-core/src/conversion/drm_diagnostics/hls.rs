@@ -18,6 +18,8 @@ const WHOLE_RESOURCE_ENCRYPTION: &str = "hls-whole-resource-encryption-unsupport
 const NULL_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 type Range = (u64, u64);
+type ReferenceId = [u8; 32];
+type Identify<'a> = dyn Fn(&str) -> Option<ReferenceId> + 'a;
 
 pub(super) enum Playlist {
     Master(Vec<PlaylistRef>),
@@ -28,6 +30,7 @@ pub(super) struct PlaylistRef {
     pub(super) path: String,
     pub(super) line: usize,
     pub(super) kind: TrackKind,
+    identity: Option<ReferenceId>,
 }
 
 fn tag_value(line: &str) -> (&str, &str) {
@@ -78,20 +81,36 @@ fn usable_reference(value: &str) -> bool {
 }
 
 fn variant_kind(attrs: &Attributes) -> TrackKind {
-    let audio_only = attrs.get("RESOLUTION").is_none()
-        && attrs.get("CODECS").is_some_and(|codecs| {
-            codecs.split(',').all(|codec| {
-                let prefix = codec.trim().split('.').next().unwrap_or("");
-                matches!(
-                    prefix.to_ascii_lowercase().as_str(),
-                    "mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "flac" | "alac"
-                )
+    let has_resolution = attrs
+        .get("RESOLUTION")
+        .and_then(|value| value.split_once('x'))
+        .is_some_and(|(width, height)| {
+            [width, height].into_iter().all(|dimension| {
+                dimension.bytes().all(|byte| byte.is_ascii_digit())
+                    && dimension.parse::<u32>().is_ok_and(|size| size > 0)
             })
         });
-    if audio_only {
-        TrackKind::Audio
-    } else {
-        TrackKind::Video
+    let Some(codecs) = attrs.get("CODECS") else {
+        return if has_resolution {
+            TrackKind::Video
+        } else {
+            TrackKind::Unknown
+        };
+    };
+    let kinds = codecs.split(',').map(|codec| {
+        let prefix = codec.trim().split('.').next().unwrap_or("");
+        match prefix.to_ascii_lowercase().as_str() {
+            "mp4a" | "ac-3" | "ec-3" | "ac-4" | "opus" | "flac" | "alac" => TrackKind::Audio,
+            "avc1" | "avc3" | "hvc1" | "hev1" | "av01" | "vp09" | "dvh1" | "dvhe" => {
+                TrackKind::Video
+            }
+            _ => TrackKind::Unknown,
+        }
+    });
+    match common(kinds) {
+        Some(TrackKind::Audio) if !has_resolution => TrackKind::Audio,
+        Some(TrackKind::Video) => TrackKind::Video,
+        _ => TrackKind::Unknown,
     }
 }
 
@@ -100,6 +119,7 @@ fn push_reference(
     path: &str,
     line: usize,
     kind: TrackKind,
+    identify: &Identify<'_>,
 ) -> Result<(), &'static str> {
     if !usable_reference(path) {
         return Err(INVALID_REFERENCE);
@@ -111,14 +131,18 @@ fn push_reference(
         path: path.into(),
         line,
         kind,
+        identity: identify(path),
     });
     Ok(())
 }
 
-fn master<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> Result<Playlist, &'static str> {
+fn master<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+    identify: &Identify<'_>,
+) -> Result<Playlist, &'static str> {
     let mut refs = Vec::new();
     let mut variant = None;
-    let mut key_uris = BTreeSet::new();
+    let mut key_resources = BTreeSet::new();
     for (line_number, line) in lines {
         let (tag, value) = tag_value(line);
         if media_tag(tag) {
@@ -141,7 +165,7 @@ fn master<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> Result<Playlist,
             "#EXT-X-I-FRAME-STREAM-INF" => {
                 let attrs = attributes(value)?;
                 let path = attrs.get("URI").ok_or(INVALID_REFERENCE)?;
-                push_reference(&mut refs, path, line_number, TrackKind::Video)?;
+                push_reference(&mut refs, path, line_number, TrackKind::Video, identify)?;
             }
             "#EXT-X-MEDIA" => {
                 let attrs = attributes(value)?;
@@ -153,26 +177,32 @@ fn master<'a>(lines: impl Iterator<Item = (usize, &'a str)>) -> Result<Playlist,
                     _ => return Err(INVALID_PLAYLIST),
                 };
                 match attrs.get("URI") {
-                    Some(path) => push_reference(&mut refs, path, line_number, kind)?,
+                    Some(path) => push_reference(&mut refs, path, line_number, kind, identify)?,
                     None if kind == TrackKind::Text => return Err(INVALID_REFERENCE),
                     None => {}
                 }
             }
             "#EXT-X-SESSION-KEY" => {
-                if let Some(uri) = attributes(value)?.get("URI") {
-                    key_uris.insert(uri.to_owned());
+                if let Some(identity) = attributes(value)?.get("URI").and_then(identify) {
+                    key_resources.insert(identity);
                 }
             }
             _ if !line.starts_with('#') => {
                 let kind = variant.take().ok_or("hls-ambiguous-playlist")?;
-                push_reference(&mut refs, line, line_number, kind)?;
+                push_reference(&mut refs, line, line_number, kind, identify)?;
             }
             _ => {}
         }
     }
-    if variant.is_some() || refs.is_empty() || refs.iter().any(|item| key_uris.contains(&item.path))
-    {
+    if variant.is_some() || refs.is_empty() {
         return Err(INVALID_REFERENCE);
+    }
+    if refs
+        .iter()
+        .filter_map(|item| item.identity)
+        .any(|id| key_resources.contains(&id))
+    {
+        return Err("hls-playlist-reuses-key-uri");
     }
     Ok(Playlist::Master(refs))
 }
@@ -190,8 +220,77 @@ fn system_id(format: &str) -> Option<String> {
 
 struct Key {
     scheme: Option<Protection>,
-    kid: Option<String>,
+    kid: KeyId,
     system: Option<String>,
+}
+
+#[derive(Clone, Default)]
+enum KeyId {
+    #[default]
+    Absent,
+    Declared {
+        value: String,
+        complete: bool,
+    },
+    Invalid,
+    Conflict,
+}
+
+impl KeyId {
+    fn from_attribute(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self::Absent;
+        };
+        match normalize_kid(value).filter(|value| value != NULL_ID) {
+            Some(value) => Self::Declared {
+                value,
+                complete: true,
+            },
+            None => Self::Invalid,
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Invalid, _) | (_, Self::Invalid) => Self::Invalid,
+            (Self::Conflict, _) | (_, Self::Conflict) => Self::Conflict,
+            (Self::Absent, Self::Absent) => Self::Absent,
+            (Self::Declared { value, .. }, Self::Absent)
+            | (Self::Absent, Self::Declared { value, .. }) => Self::Declared {
+                value,
+                complete: false,
+            },
+            (
+                Self::Declared { value, complete },
+                Self::Declared {
+                    value: other,
+                    complete: other_complete,
+                },
+            ) => {
+                if value == other {
+                    Self::Declared {
+                        value,
+                        complete: complete && other_complete,
+                    }
+                } else {
+                    Self::Conflict
+                }
+            }
+        }
+    }
+
+    fn report(self, scheme: Option<Protection>) -> (Option<String>, Option<&'static str>) {
+        match self {
+            Self::Absent => (None, None),
+            Self::Declared {
+                value,
+                complete: true,
+            } if scheme.is_some() => (Some(value), None),
+            Self::Declared { .. } => (None, Some("hls-default-kid-unresolved")),
+            Self::Invalid => (None, Some("hls-key-id-invalid")),
+            Self::Conflict => (None, Some("hls-key-id-conflict")),
+        }
+    }
 }
 
 fn common<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
@@ -201,20 +300,26 @@ fn common<T: PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
 
 struct Declaration {
     scheme: Option<Protection>,
-    kid: Option<String>,
+    kid: KeyId,
     drms: BTreeSet<String>,
     whole_resource: bool,
 }
 
 impl Declaration {
     fn from_keys(keys: &BTreeMap<String, Key>) -> Self {
+        // Key formats can supply the same key through distinct declarations.
+        let mut explicit_kids = keys
+            .values()
+            .map(|key| &key.kid)
+            .filter(|kid| !matches!(kid, KeyId::Absent));
+        let first_kid = explicit_kids.next().cloned().unwrap_or_default();
         Self {
             scheme: if keys.is_empty() {
                 Some(Protection::Clear)
             } else {
                 common(keys.values().map(|key| key.scheme)).flatten()
             },
-            kid: common(keys.values().filter_map(|key| key.kid.as_ref())).cloned(),
+            kid: explicit_kids.cloned().fold(first_kid, KeyId::merge),
             drms: keys.values().filter_map(|key| key.system.clone()).collect(),
             whole_resource: keys
                 .values()
@@ -226,9 +331,7 @@ impl Declaration {
         if self.scheme != other.scheme {
             self.scheme = None;
         }
-        if self.kid != other.kid {
-            self.kid = None;
-        }
+        self.kid = std::mem::take(&mut self.kid).merge(other.kid);
         self.drms.extend(other.drms);
         self.whole_resource |= other.whole_resource;
     }
@@ -243,7 +346,7 @@ fn merge_declaration(previous: &mut Option<Declaration>, current: Declaration) {
 
 struct Association {
     line: usize,
-    init: Option<InitReference>,
+    init: Option<Initialization>,
     reason: Option<&'static str>,
     at_map: Option<Declaration>,
     at_segments: Option<Declaration>,
@@ -251,7 +354,7 @@ struct Association {
 }
 
 impl Association {
-    fn new(line: usize, init: Result<InitReference, &'static str>) -> Self {
+    fn new(line: usize, init: Result<Initialization, &'static str>) -> Self {
         let (init, reason) = match init {
             Ok(init) => (Some(init), None),
             Err(reason) => (None, Some(reason)),
@@ -268,8 +371,8 @@ impl Association {
 
     fn target(
         self,
-        media_ranges: &BTreeMap<&str, Vec<Option<Range>>>,
-        key_uris: &BTreeSet<String>,
+        media_ranges: &BTreeMap<ReferenceId, Vec<Option<Range>>>,
+        key_resources: &BTreeSet<ReferenceId>,
     ) -> Option<Target> {
         let mut declaration = self.at_segments?;
         if let Some(at_map) = self.at_map {
@@ -277,28 +380,25 @@ impl Association {
                 declaration.scheme = None;
             }
             // The segment key can change without a new initialization section.
-            if at_map.kid != declaration.kid || declaration.scheme.is_none() {
-                declaration.kid = None;
-            }
+            declaration.kid = at_map.kid.merge(declaration.kid);
             declaration.whole_resource |= at_map.whole_resource;
         } else if matches!(
             declaration.scheme,
             Some(Protection::Cbcs | Protection::Cenc)
         ) {
             declaration.scheme = None;
-            declaration.kid = None;
         }
 
-        let reason = self.reason.or_else(|| {
+        let init_rejection = self.reason.or_else(|| {
             let init = self.init.as_ref()?;
             if declaration.whole_resource {
                 return Some(WHOLE_RESOURCE_ENCRYPTION);
             }
-            if key_uris.contains(&init.path) {
+            if key_resources.contains(&init.identity) {
                 return Some("hls-init-reuses-key-uri");
             }
-            let ranges = media_ranges.get(init.path.as_str())?;
-            let Some((start, end)) = init.range else {
+            let ranges = media_ranges.get(&init.identity)?;
+            let Some((start, end)) = init.reference.range else {
                 return Some("hls-init-reuses-media-uri");
             };
             ranges
@@ -310,38 +410,53 @@ impl Association {
                 })
                 .then_some("hls-init-overlaps-media-range")
         });
+        let (kid, kid_reason) = declaration.kid.report(declaration.scheme);
         Some(Target {
             label: String::new(),
             line: self.line,
             kind: TrackKind::Unknown,
             scheme: declaration.scheme,
-            kids: declaration.kid.into_iter().collect(),
+            kids: kid.into_iter().collect(),
             drms: declaration.drms.into_iter().collect(),
-            init: self.init.filter(|_| reason.is_none()),
-            reason,
+            init: self
+                .init
+                .filter(|_| init_rejection.is_none())
+                .map(|init| init.reference),
+            reason: init_rejection.or(kid_reason),
         })
     }
 }
 
-fn bounded_range(value: &str, previous: Option<(&str, u128)>, path: &str) -> Option<Range> {
-    let bytes = byte_range(value, previous, path).ok()?;
+fn bounded_range(value: &str, previous_end: Option<u128>) -> Option<Range> {
+    // The caller supplies an end only after matching the resource identity.
+    let previous = previous_end.map(|end| ("", end));
+    let bytes = byte_range(value, previous, "").ok()?;
     Some((bytes.offset, bytes.offset.checked_add(bytes.length - 1)?))
 }
 
-fn initialization(value: &str) -> Result<InitReference, &'static str> {
+struct Initialization {
+    identity: ReferenceId,
+    reference: InitReference,
+}
+
+fn initialization(value: &str, identify: &Identify<'_>) -> Result<Initialization, &'static str> {
     let attrs = attributes(value)?;
     let path = attrs
         .get("URI")
         .filter(|path| usable_reference(path))
         .ok_or(INVALID_REFERENCE)?;
+    let identity = identify(path).ok_or(INVALID_REFERENCE)?;
     let range = attrs
         .get("BYTERANGE")
-        .map(|value| bounded_range(value, None, path).ok_or("hls-init-range-unresolved"))
+        .map(|value| bounded_range(value, None).ok_or("hls-init-range-unresolved"))
         .transpose()?;
-    Ok(InitReference {
-        bases: Vec::new(),
-        path: path.into(),
-        range,
+    Ok(Initialization {
+        identity,
+        reference: InitReference {
+            bases: Vec::new(),
+            path: path.into(),
+            range,
+        },
     })
 }
 
@@ -351,18 +466,23 @@ struct Media<'a> {
     current: Option<usize>,
     pending_map: Option<(usize, Declaration)>,
     keys: BTreeMap<String, Key>,
-    key_uris: BTreeSet<String>,
+    key_resources: BTreeSet<ReferenceId>,
     systems: BTreeSet<String>,
     key_line: usize,
-    segment_ranges: BTreeMap<&'a str, Vec<Option<Range>>>,
-    previous_media_range: Option<(&'a str, u128)>,
+    segment_ranges: BTreeMap<ReferenceId, Vec<Option<Range>>>,
+    previous_media_range: Option<(ReferenceId, u128)>,
     pending_range: Option<&'a str>,
     pending_duration: bool,
     ended: bool,
 }
 
 impl<'a> Media<'a> {
-    fn key(&mut self, value: &str, line: usize) -> Result<(), &'static str> {
+    fn key(
+        &mut self,
+        value: &str,
+        line: usize,
+        identify: &Identify<'_>,
+    ) -> Result<(), &'static str> {
         let attrs = attributes(value)?;
         let method = attrs.get("METHOD").ok_or(INVALID_PLAYLIST)?;
         self.key_line = line;
@@ -399,13 +519,12 @@ impl<'a> Media<'a> {
         }
         let key = Key {
             scheme,
-            kid: attrs
-                .get("KEYID")
-                .and_then(normalize_kid)
-                .filter(|id| id != NULL_ID),
+            kid: KeyId::from_attribute(attrs.get("KEYID")),
             system,
         };
-        self.key_uris.insert(uri.into());
+        if let Some(identity) = identify(uri) {
+            self.key_resources.insert(identity);
+        }
         self.keys.insert(format.into(), key);
         Ok(())
     }
@@ -420,14 +539,18 @@ impl<'a> Media<'a> {
         Ok(index)
     }
 
-    fn map(&mut self, value: &str, line: usize) -> Result<(), &'static str> {
-        let init = initialization(value);
+    fn map(
+        &mut self,
+        value: &str,
+        line: usize,
+        identify: &Identify<'_>,
+    ) -> Result<(), &'static str> {
+        let init = initialization(value, identify);
         let existing = init.as_ref().ok().and_then(|init| {
             self.groups.iter().position(|group| {
-                group
-                    .init
-                    .as_ref()
-                    .is_some_and(|known| known.path == init.path && known.range == init.range)
+                group.init.as_ref().is_some_and(|known| {
+                    known.identity == init.identity && known.reference.range == init.reference.range
+                })
             })
         });
         match existing {
@@ -442,16 +565,27 @@ impl<'a> Media<'a> {
         Ok(())
     }
 
-    fn segment(&mut self, path: &'a str, line: usize) -> Result<(), &'static str> {
+    fn segment(
+        &mut self,
+        path: &str,
+        line: usize,
+        identify: &Identify<'_>,
+    ) -> Result<(), &'static str> {
         if !std::mem::take(&mut self.pending_duration) || !usable_reference(path) {
             return Err(INVALID_PLAYLIST);
         }
+        let identity = identify(path);
+        let previous_end = self
+            .previous_media_range
+            .and_then(|(previous, end)| (Some(previous) == identity).then_some(end));
         let range = self
             .pending_range
             .take()
-            .and_then(|value| bounded_range(value, self.previous_media_range, path));
-        self.previous_media_range = range.map(|(_, end)| (path, u128::from(end) + 1));
-        self.segment_ranges.entry(path).or_default().push(range);
+            .and_then(|value| bounded_range(value, previous_end));
+        self.previous_media_range = identity.zip(range.map(|(_, end)| u128::from(end) + 1));
+        if let Some(identity) = identity {
+            self.segment_ranges.entry(identity).or_default().push(range);
+        }
 
         let index = match self.current {
             Some(index) => index,
@@ -471,14 +605,19 @@ impl<'a> Media<'a> {
         Ok(())
     }
 
-    fn line(&mut self, line: &'a str, number: usize) -> Result<(), &'static str> {
+    fn line(
+        &mut self,
+        line: &'a str,
+        number: usize,
+        identify: &Identify<'_>,
+    ) -> Result<(), &'static str> {
         if self.ended && (!line.starts_with('#') || line.starts_with("#EXT")) {
             return Err(INVALID_PLAYLIST);
         }
         let (tag, value) = tag_value(line);
         match tag {
-            "#EXT-X-KEY" => self.key(value, number)?,
-            "#EXT-X-MAP" => self.map(value, number)?,
+            "#EXT-X-KEY" => self.key(value, number, identify)?,
+            "#EXT-X-MAP" => self.map(value, number, identify)?,
             "#EXT-X-ENDLIST" if value.is_empty() => self.ended = true,
             "#EXT-X-ENDLIST" => return Err(INVALID_PLAYLIST),
             "#EXTINF" => {
@@ -501,7 +640,7 @@ impl<'a> Media<'a> {
             "#EXT-X-PART" | "#EXT-X-PRELOAD-HINT" | "#EXT-X-SKIP" => {
                 return Err("hls-partial-playlist-unsupported");
             }
-            _ if !line.starts_with('#') => self.segment(line, number)?,
+            _ if !line.starts_with('#') => self.segment(line, number, identify)?,
             _ => {}
         }
         Ok(())
@@ -511,24 +650,31 @@ impl<'a> Media<'a> {
         if !self.ended {
             return Err("hls-live-playlist-unsupported");
         }
-        if self.pending_duration || self.pending_range.is_some() || self.segment_ranges.is_empty() {
+        if self.pending_duration || self.pending_range.is_some() {
             return Err(INVALID_PLAYLIST);
         }
-        let targets = self
+        let targets: Vec<_> = self
             .groups
             .into_iter()
-            .filter_map(|group| group.target(&self.segment_ranges, &self.key_uris))
+            .filter_map(|group| group.target(&self.segment_ranges, &self.key_resources))
             .enumerate()
             .map(|(i, mut target)| {
                 target.label = format!("hls-init-{}", i + 1);
                 target
             })
             .collect();
+        if targets.is_empty() {
+            return Err(INVALID_PLAYLIST);
+        }
         Ok(Playlist::Media(targets))
     }
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Playlist, &'static str> {
+/// Resolve document-relative, fetchable references to comparison-only identities.
+pub(super) fn parse_with_reference_ids(
+    bytes: &[u8],
+    identify: impl Fn(&str) -> Option<ReferenceId>,
+) -> Result<Playlist, &'static str> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("manifest-size-limit");
     }
@@ -549,11 +695,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist, &'static str> {
         .map(|(index, line)| (index + 2, line.trim()))
         .filter(|(_, line)| !line.is_empty());
     if lines.clone().any(|(_, line)| master_tag(tag_value(line).0)) {
-        return master(lines);
+        return master(lines, &identify);
     }
     let mut media = Media::default();
     for (number, line) in lines {
-        media.line(line, number)?;
+        media.line(line, number, &identify)?;
     }
     media.finish()
 }

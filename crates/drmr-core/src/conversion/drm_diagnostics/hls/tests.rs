@@ -1,4 +1,5 @@
-use super::{Playlist, Target, parse};
+use super::super::reader::{Location, Reader};
+use super::{Playlist, Target, parse_with_reference_ids};
 use crate::inspection::{Protection, TrackKind};
 
 const KID: &str = "00112233-4455-6677-8899-aabbccddeeff";
@@ -6,6 +7,11 @@ const OTHER_KID: &str = "11223344-5566-7788-99aa-bbccddeeff00";
 const FAIRPLAY: &str = "94ce86fb-07ff-4f43-adb8-93d2fa968ca2";
 const PLAYREADY: &str = "9a04f079-9840-4286-ab92-e65be0885f95";
 const WIDEVINE: &str = "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed";
+
+fn parse(bytes: &[u8]) -> Result<Playlist, &'static str> {
+    let playlist = Location::Remote("https://example.invalid/catalog/source.m3u8".into());
+    parse_with_reference_ids(bytes, |path| Reader::reference_id(&playlist, &[], path))
+}
 
 fn targets(playlist: &str) -> Vec<Target> {
     let Playlist::Media(targets) = parse(playlist.as_bytes()).unwrap() else {
@@ -57,7 +63,7 @@ fn accepts_disjoint_explicit_initialization_range_for_ctr() {
         "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
          #EXT-X-MAP:URI=\"media.mp4?auth=private\",BYTERANGE=\"40@9\"\n\
          #EXT-X-KEY:METHOD=SAMPLE-AES-CTR,KEYFORMAT=\"com.microsoft.playready\",URI=\"data:text/plain;base64,opaque\"\n\n\
-         #EXTINF:2,\n#EXT-X-BYTERANGE:80@49\nmedia.mp4?auth=private\n#EXT-X-ENDLIST\n",
+         #EXTINF:2,\n#EXT-X-BYTERANGE:80@49\n./media.mp4?auth=private\n#EXT-X-ENDLIST\n",
     );
     let [target] = media.as_slice() else {
         panic!("expected one target")
@@ -93,6 +99,41 @@ fn discovers_multivariant_video_and_audio_without_key_references() {
 }
 
 #[test]
+fn infers_variant_kind_only_from_positive_evidence() {
+    let playlist = b"#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=64000\nradio.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=640x360,CODECS=\"avc1.64001f,mp4a.40.2\"\ncombined.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS=\"hvc1.1.6.L93.B0\"\nvideo.m3u8\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=0x360\nother.m3u8\n";
+    let Playlist::Master(references) = parse(playlist).unwrap() else {
+        panic!("expected a multivariant playlist");
+    };
+    assert_eq!(
+        references
+            .iter()
+            .map(|reference| reference.kind)
+            .collect::<Vec<_>>(),
+        [
+            TrackKind::Unknown,
+            TrackKind::Unknown,
+            TrackKind::Video,
+            TrackKind::Unknown
+        ],
+    );
+}
+
+#[test]
+fn refuses_a_child_with_the_same_identity_as_a_session_key() {
+    let playlist = b"#EXTM3U\n\
+        #EXT-X-STREAM-INF:BANDWIDTH=64000\n./radio.m3u8\n\
+        #EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,URI=\"keys/../radio.m3u8\"\n";
+    assert!(matches!(
+        parse(playlist),
+        Err("hls-playlist-reuses-key-uri")
+    ));
+}
+
+#[test]
 fn leaves_default_unknown_for_rotating_keys_on_the_same_initialization() {
     let media = targets(&format!(
         "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
@@ -107,7 +148,7 @@ fn leaves_default_unknown_for_rotating_keys_on_the_same_initialization() {
     assert_eq!(target.scheme, Some(Protection::Cbcs));
     assert_eq!(target.kids, Vec::<String>::new());
     assert!(target.init.is_some());
-    assert_eq!(target.reason, None);
+    assert_eq!(target.reason, Some("hls-key-id-conflict"));
 }
 
 #[test]
@@ -140,6 +181,63 @@ fn leaves_kid_unresolved_when_it_changes_between_map_and_first_segment() {
     };
     assert_eq!(target.scheme, Some(Protection::Cbcs));
     assert_eq!(target.kids, Vec::<String>::new());
+    assert_eq!(target.reason, Some("hls-key-id-conflict"));
+}
+
+#[test]
+fn preserves_kid_conflict_across_missing_declarations_and_aliased_maps() {
+    let media = targets(&format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+         #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key1\",KEYID={KID}\n\
+         #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nfirst.m4s\n\
+         #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key2\"\n#EXTINF:2,\nsecond.m4s\n\
+         #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key3\",KEYID={OTHER_KID}\n\
+         #EXT-X-MAP:URI=\"pack/../init.mp4\"\n#EXTINF:2,\nthird.m4s\n#EXT-X-ENDLIST\n",
+    ));
+    let [target] = media.as_slice() else {
+        panic!("expected one target");
+    };
+    assert_eq!(target.scheme, Some(Protection::Cbcs));
+    assert!(target.kids.is_empty());
+    assert_eq!(target.reason, Some("hls-key-id-conflict"));
+    assert!(target.init.is_some());
+}
+
+#[test]
+fn reports_malformed_and_conflicting_format_kids_without_discarding_init() {
+    for (kid, reason) in [
+        ("malformed", "hls-key-id-invalid"),
+        (OTHER_KID, "hls-key-id-conflict"),
+    ] {
+        let media = targets(&format!(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n\
+             #EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.microsoft.playready\",URI=\"data:text/plain;base64,opaque\",KEYID={KID}\n\
+             #EXT-X-KEY:METHOD=SAMPLE-AES,KEYFORMAT=\"com.apple.streamingkeydelivery\",URI=\"skd://private\",KEYID={kid}\n\
+             #EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\nfirst.m4s\n#EXT-X-ENDLIST\n",
+        ));
+        let [target] = media.as_slice() else {
+            panic!("expected one target");
+        };
+        assert_eq!(target.scheme, Some(Protection::Cbcs));
+        assert!(target.kids.is_empty());
+        assert_eq!(target.reason, Some(reason));
+        assert!(target.init.is_some());
+    }
+}
+
+#[test]
+fn reports_a_kid_declared_only_after_the_map_as_unresolved() {
+    let media = targets(&format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+         #EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key1\",KEYID={KID}\n\
+         #EXTINF:2,\nfirst.m4s\n#EXT-X-ENDLIST\n",
+    ));
+    let [target] = media.as_slice() else {
+        panic!("expected one target");
+    };
+    assert!(target.kids.is_empty());
+    assert_eq!(target.reason, Some("hls-default-kid-unresolved"));
+    assert!(target.init.is_some());
 }
 
 #[test]
@@ -177,7 +275,7 @@ fn rejects_unbounded_or_ambiguous_initialization_resources() {
     ] {
         let media = targets(&format!(
             "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"shared.mp4\"{map}\n\
-             #EXTINF:2,\n{segment_range}shared.mp4\n#EXT-X-ENDLIST\n",
+             #EXTINF:2,\n{segment_range}pack/../shared.mp4\n#EXT-X-ENDLIST\n",
         ));
         let [target] = media.as_slice() else {
             panic!("expected one target")
@@ -196,7 +294,7 @@ fn leaves_whole_resource_encryption_and_reused_key_uris_unchecked() {
         ),
         (
             "SAMPLE-AES",
-            "init.mp4?token=private",
+            "keys/../init.mp4?token=private",
             "hls-init-reuses-key-uri",
         ),
     ] {
