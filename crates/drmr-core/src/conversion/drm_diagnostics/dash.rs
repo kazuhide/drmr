@@ -1,9 +1,13 @@
 //! Discover standalone initialization references without resolving a media timeline.
 
-use super::{InitReference, Target, normalize_kid};
+use super::{
+    InitReference, Target, normalize_kid,
+    reader::{Location, Reader},
+};
 use crate::{
     conversion::dash::{DASH_NS, MAX_TRACKS, attribute, children, expand, one},
     inspection::{MAX_MANIFEST_BYTES, Protection, TrackKind},
+    source::pyurl::urlsplit,
 };
 use roxmltree::{Document, Node, ParsingOptions};
 
@@ -14,8 +18,9 @@ const MP4_PROTECTION: &str = "urn:mpeg:dash:mp4protection:2011";
 const MAX_DECLARATIONS: usize = 64;
 const MAX_KEYS: usize = 64;
 const MAX_REFERENCE_BYTES: usize = 4096;
+const UNSUPPORTED_MEDIA: &str = "dash-media-reference-not-supported";
 
-pub(super) fn targets(bytes: &[u8]) -> Result<Vec<Target>, &'static str> {
+pub(super) fn targets_in(bytes: &[u8], source: &Location) -> Result<Vec<Target>, &'static str> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
         return Err("manifest-size-limit");
     }
@@ -48,6 +53,16 @@ pub(super) fn targets(bytes: &[u8]) -> Result<Vec<Target>, &'static str> {
     if periods.next().is_some() {
         return Err("dash-single-period-required");
     }
+    // A linked scope may contain no inline Representation at all.
+    if mpd.descendants().any(|node| {
+        matches!(
+            node.tag_name().name(),
+            "MPD" | "Period" | "AdaptationSet" | "Representation"
+        ) && node.tag_name().namespace() == namespace
+            && has_xlink(node)
+    }) {
+        return Err("dash-external-scope-not-supported");
+    }
 
     let mut targets = Vec::new();
     let mut line = 1;
@@ -67,20 +82,9 @@ pub(super) fn targets(bytes: &[u8]) -> Result<Vec<Target>, &'static str> {
             })
             .ok_or("dash-representation-structure-not-supported")?;
         let scopes = [mpd, period, adaptation, rep];
-        let externally_defined = scopes.into_iter().any(has_xlink);
-        let (facts, kind, init) = if externally_defined {
-            (
-                Declaration::default(),
-                TrackKind::Unknown,
-                Err("dash-external-scope-not-supported"),
-            )
-        } else {
-            (
-                declaration(adaptation, rep)?,
-                track_kind(adaptation, rep),
-                initialization(scopes),
-            )
-        };
+        let facts = declaration(adaptation, rep)?;
+        let kind = track_kind(adaptation, rep);
+        let init = initialization(scopes, source);
         let start = rep.range().start;
         line += text.as_bytes()[offset..=start]
             .windows(2)
@@ -132,7 +136,6 @@ fn track_kind(adaptation: Node<'_, '_>, rep: Node<'_, '_>) -> TrackKind {
     }
 }
 
-#[derive(Default)]
 struct Declaration {
     scheme: Option<Protection>,
     kids: Vec<String>,
@@ -248,7 +251,10 @@ fn key_set(value: &str, count: &mut usize) -> Result<Option<Vec<String>>, &'stat
     Ok((valid && !keys.is_empty()).then_some(keys))
 }
 
-fn initialization<'a>(scopes: [Node<'a, 'a>; 4]) -> Result<InitReference, &'static str> {
+fn initialization<'a>(
+    scopes: [Node<'a, 'a>; 4],
+    source: &Location,
+) -> Result<InitReference, &'static str> {
     let [_, _, _, rep] = scopes;
     let mut bases = Vec::new();
     let mut templates = Vec::new();
@@ -282,11 +288,17 @@ fn initialization<'a>(scopes: [Node<'a, 'a>; 4]) -> Result<InitReference, &'stat
         return Err("dash-initialization-addressing-not-supported");
     }
     let template = attribute(&templates, "initialization").ok_or("dash-initialization-required")?;
-    Ok(InitReference {
+    let initialization = InitReference {
         bases,
         path: initialization_path(template, rep)?,
         range: None,
-    })
+    };
+    if let Some(media) = attribute(&templates, "media")
+        && aliases_media(source, &initialization, media, rep)?
+    {
+        return Err("dash-initialization-media-alias");
+    }
+    Ok(initialization)
 }
 
 fn base_url(base: Node<'_, '_>) -> Result<String, &'static str> {
@@ -312,14 +324,32 @@ fn base_url(base: Node<'_, '_>) -> Result<String, &'static str> {
 }
 
 fn initialization_path(template: &str, rep: Node<'_, '_>) -> Result<String, &'static str> {
+    let values = template_values(template, rep, false)?;
+    let path = expand(template, values.id, &values.bandwidth, 0, 0).map_err(|error| error.0)?;
+    if path.trim().is_empty() || path.chars().any(char::is_control) {
+        return Err("dash-initialization-reference-not-supported");
+    }
+    Ok(path)
+}
+
+struct TemplateValues<'a> {
+    id: &'a str,
+    bandwidth: String,
+    numeric: bool,
+}
+
+fn template_values<'a>(
+    template: &str,
+    rep: Node<'a, '_>,
+    media: bool,
+) -> Result<TemplateValues<'a>, &'static str> {
     if template.len() > MAX_REFERENCE_BYTES {
         return Err("dash-template-size-limit");
     }
     let mut id = "";
     let mut bandwidth = String::new();
+    let mut numeric = None;
     let mut tokens = template.split('$').skip(1);
-    // Initialization is independent of segment number and time. Validate its
-    // tokens before calling the shared template expander.
     while let Some(token) = tokens.next() {
         if tokens.next().is_none() {
             return Err("dash-invalid-template");
@@ -345,19 +375,98 @@ fn initialization_path(template: &str, rep: Node<'_, '_>) -> Result<String, &'st
                     .ok_or("dash-initialization-template-value-required")?
                     .to_string();
             }
-            _ => return Err("dash-template-expression-not-supported"),
+            _ => {
+                let name = token.split('%').next().unwrap_or_default();
+                if !media
+                    || !matches!(name, "Number" | "Time")
+                    || numeric.is_some_and(|previous| previous != name)
+                {
+                    return Err("dash-template-expression-not-supported");
+                }
+                numeric = Some(name);
+            }
         }
     }
-    let path = expand(template, id, &bandwidth, 0, 0).map_err(|error| error.0)?;
-    if path.trim().is_empty() || path.chars().any(char::is_control) {
-        return Err("dash-initialization-reference-not-supported");
+    Ok(TemplateValues {
+        id,
+        bandwidth,
+        numeric: numeric.is_some(),
+    })
+}
+
+fn aliases_media(
+    source: &Location,
+    init: &InitReference,
+    media: &str,
+    rep: Node<'_, '_>,
+) -> Result<bool, &'static str> {
+    // Both probes are wider than the supported decimal padding. Each begins
+    // with a digit that occurs nowhere else in that probe.
+    const PROBE: u64 = 10_000_000_000_000_000_000;
+    const CHECK_PROBE: u64 = 12_222_222_222_222_222_222;
+    let key = |reference: &str| Reader::reference_key(source, &init.bases, reference);
+    let init_key = key(&init.path).ok_or("invalid-diagnostic-reference")?;
+    let values = template_values(media, rep, true).map_err(|_| UNSUPPORTED_MEDIA)?;
+    let expand_media = |value| {
+        expand(media, values.id, &values.bandwidth, value, value).map_err(|_| UNSUPPORTED_MEDIA)
+    };
+    let resolved_media = |value| key(&expand_media(value)?).ok_or(UNSUPPORTED_MEDIA);
+    if !values.numeric {
+        return Ok(resolved_media(0)? == init_key);
     }
-    Ok(path)
+
+    let marker = PROBE.to_string();
+    let reference = expand_media(PROBE)?;
+    let parts = urlsplit(&reference, "").map_err(|_| UNSUPPORTED_MEDIA)?;
+    if parts.scheme.contains(&marker)
+        || parts.netloc.contains(&marker)
+        || crosses_escape(&reference, &marker)
+    {
+        return Err(UNSUPPORTED_MEDIA);
+    }
+    let sample = key(&reference).ok_or(UNSUPPORTED_MEDIA)?;
+    if sample.replace(&marker, &CHECK_PROBE.to_string()) != resolved_media(CHECK_PROBE)? {
+        return Err(UNSUPPORTED_MEDIA);
+    }
+    let Some((prefix, _)) = sample.split_once(&marker) else {
+        // Resolution can remove a numeric path component with a dot segment.
+        return Ok(sample == init_key);
+    };
+    let Some(after_prefix) = init_key.strip_prefix(prefix) else {
+        return Ok(false);
+    };
+    // Any matching expansion must start its first surviving substitution here.
+    // Replay each possible decimal width through the actual expander and resolver
+    // so padding and repeated uses of the same value are checked together.
+    let digits = after_prefix
+        .bytes()
+        .take(marker.len())
+        .take_while(u8::is_ascii_digit)
+        .count();
+    for width in 1..=digits {
+        if let Ok(value) = after_prefix[..width].parse::<u64>()
+            && resolved_media(value).is_ok_and(|candidate| candidate == init_key)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn crosses_escape(reference: &str, marker: &str) -> bool {
+    reference.match_indices(marker).any(|(start, _)| {
+        let prefix = &reference.as_bytes()[..start];
+        prefix.ends_with(b"%") || matches!(prefix, [.., b'%', digit] if digit.is_ascii_hexdigit())
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn targets(bytes: &[u8]) -> Result<Vec<Target>, &'static str> {
+        targets_in(bytes, &Location::Local("manifest.mpd".into()))
+    }
 
     const KID: &str = "11112222-3333-4444-AAAA-555566667777";
     const OTHER_KID: &str = "88889999-AAAA-BBBB-CCCC-DDDDEEEEFFFF";
@@ -519,27 +628,120 @@ mod tests {
     }
 
     #[test]
-    fn treats_external_scopes_and_xml_base_as_unsupported() {
+    fn xml_base_leaves_a_source_positioned_unavailable_target() {
         let manifest = concat!(
-            "<MPD xmlns:x='http://www.w3.org/1999/xlink'>\r",
+            "<MPD>\r",
             "<Period><AdaptationSet contentType='video'>\r\n",
             "<SegmentTemplate initialization='base.mp4'/>\n",
             "<Representation id='local'/>\r",
-            "<Representation x:href='https://example.invalid/replacement'/>\r\n",
             "<Representation xml:base='assets/'/>",
             "</AdaptationSet></Period></MPD>",
         );
         let tracks = targets(manifest.as_bytes()).unwrap();
-        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks.len(), 2);
         assert_eq!(
             tracks.iter().map(|track| track.line).collect::<Vec<_>>(),
-            [4, 5, 6]
+            [4, 5]
         );
         assert_eq!(tracks[0].init.as_ref().unwrap().path, "base.mp4");
-        assert_eq!(tracks[1].kind, TrackKind::Unknown);
-        assert_eq!(tracks[1].reason, Some("dash-external-scope-not-supported"));
-        assert_eq!(tracks[2].reason, Some("dash-base-url-not-supported"));
-        assert!(tracks[1..].iter().all(|track| track.init.is_none()));
+        assert_eq!(tracks[1].reason, Some("dash-base-url-not-supported"));
+        assert_eq!(tracks[1].init, None);
+    }
+
+    #[test]
+    fn refuses_external_presentation_scopes_with_or_without_inline_representations() {
+        for body in [
+            "<AdaptationSet x:href='external.xml'/>",
+            "<AdaptationSet><Representation x:href='external.xml'/></AdaptationSet>",
+        ] {
+            let manifest = format!(
+                "<MPD xmlns:x='http://www.w3.org/1999/xlink'><Period>
+                   <AdaptationSet><Representation>
+                     <SegmentTemplate initialization='init.mp4' media='seg-$Number$.m4s'/>
+                   </Representation></AdaptationSet>
+                   {body}
+                 </Period></MPD>"
+            );
+            assert_eq!(
+                targets(manifest.as_bytes()),
+                Err("dash-external-scope-not-supported")
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_inherited_media_that_can_alias_initialization() {
+        for (init, media) in [
+            ("init.mp4", "init.mp4"),
+            ("init.mp4", "track/../init%2Emp4"),
+            ("init.mp4", "$Number$/../init.mp4"),
+            ("seg-57.mp4", "seg-$Number$.mp4"),
+            ("seg-00057.mp4", "seg-$Time%05d$.mp4"),
+            ("57/seg-00057.mp4", "$Time$/seg-$Time%05d$.mp4"),
+        ] {
+            let manifest = format!(
+                "<MPD><BaseURL>assets/</BaseURL><Period>
+                   <AdaptationSet><SegmentTemplate media='{media}'/>
+                     <Representation><SegmentTemplate initialization='{init}'/></Representation>
+                   </AdaptationSet>
+                 </Period></MPD>"
+            );
+            let target = &targets(manifest.as_bytes()).unwrap()[0];
+            assert_eq!(target.init, None, "initialization {init}, media {media}");
+            assert_eq!(target.reason, Some("dash-initialization-media-alias"));
+        }
+    }
+
+    #[test]
+    fn resolves_distinct_init_and_numeric_media_templates_without_reading_media() {
+        for (init, media) in [
+            (
+                "$RepresentationID$/init.mp4",
+                "$RepresentationID$/seg-$Number$.m4s",
+            ),
+            ("seg-00057.mp4", "seg-$Number$.mp4"),
+        ] {
+            let manifest = format!(
+                "<MPD><Period><AdaptationSet><Representation id='video'>
+                   <SegmentTemplate initialization='{init}' media='{media}'/>
+                 </Representation></AdaptationSet></Period></MPD>"
+            );
+            let target = &targets(manifest.as_bytes()).unwrap()[0];
+            assert!(target.init.is_some(), "{:?}", target.reason);
+            assert_eq!(target.reason, None);
+        }
+    }
+
+    #[test]
+    fn checks_remote_media_against_the_effective_manifest_location() {
+        let source = Location::Remote("https://example.invalid/manifests/video.mpd".into());
+        let manifest =
+            br#"<MPD><BaseURL>../assets/</BaseURL><Period><AdaptationSet><Representation>
+          <SegmentTemplate initialization="segment-007.mp4?variant=video"
+            media="https://EXAMPLE.invalid:443/assets/segment-$Number%03d$.mp4?variant=video"/>
+        </Representation></AdaptationSet></Period></MPD>"#;
+        let target = &targets_in(manifest, &source).unwrap()[0];
+        assert_eq!(target.init, None);
+        assert_eq!(target.reason, Some("dash-initialization-media-alias"));
+    }
+
+    #[test]
+    fn refuses_media_whose_numeric_reference_is_unsupported() {
+        let source = Location::Remote("https://example.invalid/manifest.mpd".into());
+        for media in [
+            "https://$Number$.example.invalid/segment.mp4",
+            "segment-%3$Number$.mp4",
+            "segment-$Number$-$Time$.mp4",
+        ] {
+            let manifest = format!(
+                "<MPD><Period><AdaptationSet><Representation>
+                   <SegmentTemplate initialization='init.mp4' media='{media}'/>
+                 </Representation></AdaptationSet></Period></MPD>"
+            );
+            let target = &targets_in(manifest.as_bytes(), &source).unwrap()[0];
+            assert_eq!(target.init, None);
+            assert_eq!(target.reason, Some(UNSUPPORTED_MEDIA));
+        }
     }
 
     #[test]
