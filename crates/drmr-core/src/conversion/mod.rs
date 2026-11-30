@@ -21,6 +21,7 @@ mod buffered_copy;
 pub mod configuration;
 pub(crate) mod dash;
 pub mod dash_addressing;
+pub mod drm_diagnostics;
 mod execution;
 mod finite;
 pub mod key_file;

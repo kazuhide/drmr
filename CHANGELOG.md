@@ -5,6 +5,13 @@ for installation, stable interfaces and versioning.
 
 ## [Unreleased]
 
+### Added
+
+- Key-free DRM initialization checks for supported local and HTTP(S) DASH and
+  fragmented MP4 HLS, with JSON comparisons and explicit CI expectations.
+- Standalone PSSH, PlayReady Object, and KID inspection, configuration guidance,
+  and metadata-bound operator playback observations.
+
 ## [1.3.0] - 2026-11-08
 
 ### Added

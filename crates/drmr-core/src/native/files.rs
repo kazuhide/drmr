@@ -1,11 +1,47 @@
 //! Private file creation and validation without a readable secret-file interval.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read as _};
 use std::path::Path;
 
 #[cfg(windows)]
 static PRIVATE_DIRECTORY_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Read a regular file within a byte limit. A FIFO replacement cannot block Unix opens.
+pub fn read_regular_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "regular file within byte limit required",
+        )
+    };
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+        File::from(rustix::fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(windows)]
+    let file = {
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(invalid());
+        }
+        File::open(path)?
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
 
 /// Create private directories, refusing insecure existing directories on Windows.
 pub fn create_private_dir_all(path: &Path) -> io::Result<()> {

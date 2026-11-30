@@ -226,7 +226,7 @@ pub(super) fn create_media(parent: &File) -> Result<File, ConversionError> {
     open_entry(parent, "media".as_ref(), Path::new("media"), true)
 }
 
-pub(super) fn open_entry(
+pub(in crate::conversion) fn open_entry(
     parent: &File,
     name: &std::ffi::OsStr,
     path: &Path,
@@ -280,7 +280,10 @@ pub(super) fn open_entry(
 }
 
 #[cfg(windows)]
-pub(super) fn open_directory(path: &Path, allow_delete: bool) -> Result<File, ConversionError> {
+pub(in crate::conversion) fn open_directory(
+    path: &Path,
+    allow_delete: bool,
+) -> Result<File, ConversionError> {
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = super::OpenOptions::new()
         // Directory identity pins also support owner/ACL queries at native moves.

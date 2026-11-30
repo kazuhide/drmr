@@ -14,6 +14,7 @@ pub use files::{
     PrivateTempDir, PrivateTempFile, create_private_dir_all, create_private_dir_new,
     create_private_new, create_private_or_truncate, create_private_update, open_private_read,
     open_private_shared_read, private_tempdir, private_tempdir_in, private_tempfile,
+    read_regular_bounded,
 };
 #[cfg(unix)]
 mod broker;

@@ -416,7 +416,10 @@ pub fn unquote(text: &str) -> String {
 }
 
 fn unquote_ascii(run: &str) -> String {
-    let bytes = run.as_bytes();
+    String::from_utf8_lossy(&unquote_bytes(run.as_bytes())).into_owned()
+}
+
+pub(crate) fn unquote_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -432,7 +435,7 @@ fn unquote_ascii(run: &str) -> String {
             index += 1;
         }
     }
-    String::from_utf8_lossy(&decoded).into_owned()
+    decoded
 }
 
 /// `quote_from_bytes(data, safe="/")`: ASCII letters, digits, `_.-~` and `/` as they are,

@@ -1,0 +1,9 @@
+name = "drmr_formal"
+defaultTargets = ["drm-proof"]
+
+[[lean_lib]]
+name = "DrmProofs"
+
+[[lean_exe]]
+name = "drm-proof"
+root = "Main"

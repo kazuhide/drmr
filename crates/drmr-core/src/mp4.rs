@@ -223,6 +223,11 @@ fn children_offset(data: &[u8], header: &BoxHeader) -> Option<usize> {
     None
 }
 
+pub(crate) fn sample_entry_prefix_complete(data: &[u8], header: &BoxHeader) -> bool {
+    let fixed_fields_end = children_offset(data, header).unwrap_or(header.header_size + 8);
+    fixed_fields_end <= header.size
+}
+
 fn parse_range(
     data: &[u8],
     start: usize,

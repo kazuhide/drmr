@@ -134,7 +134,7 @@ impl ConvertArgs {
 
 #[derive(Args)]
 pub struct VerifyArgs {
-    /// Result media to compare with the source.
+    /// Result media, or a local or HTTP(S) DASH/HLS manifest with --drm-only.
     #[arg(required_unless_present = "plan", conflicts_with = "plan")]
     pub output: Option<PathBuf>,
     /// Verify saved-plan source fingerprints, output intent, and complete media correspondence.
@@ -147,8 +147,10 @@ pub struct VerifyArgs {
     pub outputs: Option<PathBuf>,
     #[command(flatten)]
     pub manifest: ManifestArgs,
+    #[command(flatten)]
+    pub drm: crate::drm_cli::VerifyDrmArgs,
     /// Original source media. Required to verify content correspondence.
-    #[arg(long, required_unless_present_any = ["plan", "manifest_only"])]
+    #[arg(long, required_unless_present_any = ["plan", "manifest_only", "drm_only"])]
     #[arg(help_heading = "Input", value_name = "INPUT")]
     pub source: Option<PathBuf>,
     /// Protected JSON configuration: input keys for source, output keys for result.
@@ -908,6 +910,9 @@ pub fn convert(args: &ConvertArgs) -> ExitCode {
 }
 
 pub fn verify(args: &VerifyArgs) -> ExitCode {
+    if args.drm.drm_only {
+        return crate::drm_cli::verify(args);
+    }
     if args.manifest.manifest_only {
         return crate::bundle_cli::verify_manifest(args);
     }
