@@ -17,6 +17,8 @@ directly or through a multivariant playlist, and uses `EXT-X-MAP` references and
 their byte ranges. A supported HLS initializer describes one media track. Mixed
 audio and video variants require separately referenced renditions. Variable
 substitution in HLS resource references is outside this scope.
+All referenced playlists must be resolved and parsed before initialization
+reads start so key, media and initialization references can be distinguished.
 Multiple candidate sample descriptions, conflicting
 declarations, and initialization references that cannot be resolved contribute
 incomplete findings. The HLS check covers default fMP4 sample protection.

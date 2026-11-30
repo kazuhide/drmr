@@ -200,7 +200,7 @@ fn verify(
     let targets = if format == InputFormat::Dash {
         dash::targets_in(&bytes, &source).map(|targets| vec![(source, targets)])
     } else {
-        hls_targets(reader, source, &bytes, &mut report.findings)
+        hls_targets(reader, source, &bytes)
     };
     let targets = match targets {
         Ok(targets) => targets,
@@ -238,7 +238,6 @@ fn hls_targets(
     reader: &mut Reader<'_, '_>,
     source: Location,
     bytes: &[u8],
-    findings: &mut Vec<String>,
 ) -> Result<Vec<(Location, Vec<Target>)>, &'static str> {
     use hls::Playlist;
     let (mut playlists, master_roles) = match hls::parse_with_reference_ids(bytes, |reference| {
@@ -259,40 +258,24 @@ fn hls_targets(
                     .is_some()
             })
         {
-            findings.push("hls-playlist-reference-overlaps-resource".into());
-            continue;
+            return Err("hls-playlist-reference-overlaps-resource");
         }
-        let resolved = Reader::resolve(&source, &[], &playlist.path);
-        let result = resolved.and_then(|location| {
-            if location == source {
-                return Err(ConversionError("hls-playlist-reference-cycle"));
-            }
-            reader.manifest(&location, false)
-        });
-        let (bytes, location) = match result {
-            Ok(result) if result.1 != source => result,
-            Ok(_) => {
-                findings.push("hls-playlist-reference-cycle".into());
-                continue;
-            }
-            Err(error) => {
-                findings.push(error.0.into());
-                continue;
-            }
-        };
+        let location = Reader::resolve(&source, &[], &playlist.path).map_err(|error| error.0)?;
+        if location == source {
+            return Err("hls-playlist-reference-cycle");
+        }
+        let (bytes, location) = reader.manifest(&location, false).map_err(|error| error.0)?;
+        if location == source {
+            return Err("hls-playlist-reference-cycle");
+        }
+        // A child we could not fully parse may designate a sibling's initialization
+        // as a key or media resource. Resolve every child's reference roles before
+        // letting any target reach the initialization reader.
         let (mut targets, roles) = match hls::parse_with_reference_ids(&bytes, |reference| {
             Reader::reference_id(&location, &[], reference)
-        }) {
-            Ok(Playlist::Media(targets, roles)) => (targets, roles),
-            Ok(Playlist::Master(..)) => {
-                findings.push("hls-nested-multivariant-playlist".into());
-                continue;
-            }
-            Err(code @ "hls-variable-substitution-unsupported") => return Err(code),
-            Err(code) => {
-                findings.push(code.into());
-                continue;
-            }
+        })? {
+            Playlist::Media(targets, roles) => (targets, roles),
+            Playlist::Master(..) => return Err("hls-nested-multivariant-playlist"),
         };
         role_count += roles.count();
         if role_count > MAX_HLS_ROLE_REFERENCES {
@@ -318,8 +301,6 @@ fn hls_targets(
             }
         }
     }
-    findings.sort();
-    findings.dedup();
     Ok(groups)
 }
 

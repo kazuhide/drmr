@@ -412,28 +412,37 @@ fn drm_url_diagnostics_check_initializer_roles_across_hls_playlists() {
 }
 
 #[test]
-fn drm_url_diagnostics_stop_before_initializers_if_child_key_variables_are_unresolved() {
+fn drm_url_diagnostics_stop_before_initializers_if_child_references_are_unresolved() {
     let master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=200\nb.m3u8\n";
     let first = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\na.m4s\n#EXT-X-ENDLIST\n";
-    let second = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"key\",VALUE=\"init.mp4\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"{$key}\"\n#EXT-X-MAP:URI=\"other.mp4\"\n#EXTINF:2,\nb.m4s\n#EXT-X-ENDLIST\n";
-    let server = Server::new(
-        BTreeMap::from([
+    let variables = b"#EXTM3U\n#EXT-X-DEFINE:NAME=\"key\",VALUE=\"init.mp4\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"{$key}\"\n#EXT-X-MAP:URI=\"other.mp4\"\n#EXTINF:2,\nb.m4s\n#EXT-X-ENDLIST\n";
+    let partial = b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"init.mp4\"\n#EXT-X-PART:DURATION=1,URI=\"partial.m4s\"\n#EXT-X-ENDLIST\n";
+    for (second, reason) in [
+        (
+            Some(variables.as_slice()),
+            "hls-variable-substitution-unsupported",
+        ),
+        (Some(partial.as_slice()), "hls-partial-playlist-unsupported"),
+        (None, "remote-metadata-unavailable"),
+    ] {
+        let mut routes = BTreeMap::from([
             ("/entry", Body::Bytes(master.to_vec())),
             ("/a.m3u8", Body::Bytes(first.to_vec())),
-            ("/b.m3u8", Body::Bytes(second.to_vec())),
-        ]),
-        true,
-        false,
-    );
-    let report = converter(Stop::new(), Arc::new(Collector::default()))
-        .verify_drm_url(&server.url(), &policy())
-        .unwrap();
-    assert_eq!(report.status.as_str(), "incomplete");
-    assert_eq!(report.findings, ["hls-variable-substitution-unsupported"]);
-    let calls = server.calls.lock().unwrap();
-    assert!(calls.iter().all(|(target, _)| {
-        target.starts_with("/entry?") || matches!(target.as_str(), "/a.m3u8" | "/b.m3u8")
-    }));
+        ]);
+        if let Some(second) = second {
+            routes.insert("/b.m3u8", Body::Bytes(second.to_vec()));
+        }
+        let server = Server::new(routes, true, false);
+        let report = converter(Stop::new(), Arc::new(Collector::default()))
+            .verify_drm_url(&server.url(), &policy())
+            .unwrap();
+        assert_eq!(report.status.as_str(), "incomplete");
+        assert_eq!(report.findings, [reason]);
+        let calls = server.calls.lock().unwrap();
+        assert!(calls.iter().all(|(target, _)| {
+            target.starts_with("/entry?") || matches!(target.as_str(), "/a.m3u8" | "/b.m3u8")
+        }));
+    }
 }
 
 #[test]
