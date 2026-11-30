@@ -141,6 +141,34 @@ fn diagnostic_requires_original_format_for_a_protected_sample_entry() {
 }
 
 #[test]
+fn diagnostic_requires_the_original_format_to_agree_with_the_wrapper_role() {
+    for (wrapper, prefix, original) in [
+        (*b"encv", 78, *b"mp4a"),
+        (*b"enca", 28, *b"avc1"),
+        (*b"encv", 78, *b"encv"),
+    ] {
+        let protection = container(
+            *b"sinf",
+            &[
+                atom(*b"frma", &original),
+                scheme(*b"cenc"),
+                container(*b"schi", &[encryption(1)]),
+            ],
+        );
+        let sample = atom(wrapper, &[&vec![0; prefix], protection.as_slice()].concat());
+        let bytes = movie(&sample, 1);
+        assert_eq!(
+            inspect_metadata(&bytes).unwrap().protection,
+            Protection::Cenc
+        );
+        assert_eq!(
+            inspect_drm_initialization(&bytes),
+            Err(InspectionError("initialization-sample-protection-invalid"))
+        );
+    }
+}
+
+#[test]
 fn diagnostic_requires_exact_protection_box_framing() {
     let normal_scheme = scheme(*b"cenc");
     let normal_tenc = encryption(1);

@@ -130,17 +130,18 @@ fn uses_variable_references(line: &str) -> bool {
         && line.contains("{$")
 }
 
-struct VariantGroups {
+struct Variant {
+    kind: VariantKind,
     audio: Option<String>,
     video: Option<String>,
 }
 
 enum VariantKind {
     Single(TrackKind),
-    Mixed(VariantGroups),
+    Mixed,
 }
 
-fn variant_kind(attrs: &Attributes) -> VariantKind {
+fn stream_variant(attrs: &Attributes) -> Variant {
     let has_resolution = attrs
         .get("RESOLUTION")
         .and_then(|value| value.split_once('x'))
@@ -169,18 +170,21 @@ fn variant_kind(attrs: &Attributes) -> VariantKind {
     let has_audio = audio.is_some() || kinds.clone().any(|kind| kind == TrackKind::Audio);
     let has_video =
         has_resolution || video.is_some() || kinds.clone().any(|kind| kind == TrackKind::Video);
-    if has_audio && has_video {
-        return VariantKind::Mixed(VariantGroups {
-            audio: audio.map(str::to_owned),
-            video: video.map(str::to_owned),
-        });
+    let kind = if has_audio && has_video {
+        VariantKind::Mixed
+    } else {
+        VariantKind::Single(match common(kinds) {
+            Some(TrackKind::Audio) if !has_resolution => TrackKind::Audio,
+            Some(TrackKind::Video) => TrackKind::Video,
+            None if codecs.is_none() && has_resolution => TrackKind::Video,
+            _ => TrackKind::Unknown,
+        })
+    };
+    Variant {
+        kind,
+        audio: audio.map(str::to_owned),
+        video: video.map(str::to_owned),
     }
-    VariantKind::Single(match common(kinds) {
-        Some(TrackKind::Audio) if !has_resolution => TrackKind::Audio,
-        Some(TrackKind::Video) => TrackKind::Video,
-        None if codecs.is_none() && has_resolution => TrackKind::Video,
-        _ => TrackKind::Unknown,
-    })
 }
 
 fn push_reference(
@@ -206,7 +210,12 @@ fn push_reference(
     Ok(index)
 }
 
-type RenditionGroup = BTreeMap<String, Vec<Option<ReferenceId>>>;
+enum Rendition {
+    Inline,
+    Playlist(Option<ReferenceId>),
+}
+
+type RenditionGroup = BTreeMap<String, Vec<Rendition>>;
 
 #[derive(Default)]
 struct Renditions {
@@ -232,10 +241,10 @@ impl Renditions {
         let member = match attrs.get("URI") {
             Some(path) => {
                 let index = push_reference(refs, path, line, kind, identify)?;
-                refs[index].identity
+                Rendition::Playlist(refs[index].identity)
             }
             None if kind == TrackKind::Text => return Err(INVALID_REFERENCE),
-            None => None,
+            None => Rendition::Inline,
         };
         let groups = match kind {
             TrackKind::Audio => &mut self.audio,
@@ -250,26 +259,52 @@ impl Renditions {
 
     fn primary_kind(
         &self,
-        groups: &VariantGroups,
+        variant: &Variant,
         identity: Option<ReferenceId>,
     ) -> Result<TrackKind, &'static str> {
-        let identity = identity.ok_or(MULTIPLEXED_VARIANT)?;
-        let external = |renditions: &RenditionGroup, name: Option<&str>| {
-            name.and_then(|name| renditions.get(name))
-                .is_some_and(|members| {
-                    members
-                        .iter()
-                        .all(|member| member.is_some_and(|member| member != identity))
-                })
-        };
+        let audio = variant
+            .audio
+            .as_ref()
+            .and_then(|name| self.audio.get(name))
+            .map(Vec::as_slice);
+        let video = variant
+            .video
+            .as_ref()
+            .and_then(|name| self.video.get(name))
+            .map(Vec::as_slice);
         // A URI-less rendition is carried inside the primary media playlist.
-        match (
-            external(&self.audio, groups.audio.as_deref()),
-            external(&self.video, groups.video.as_deref()),
-        ) {
-            (true, false) => Ok(TrackKind::Video),
-            (false, true) => Ok(TrackKind::Audio),
-            _ => Err(MULTIPLEXED_VARIANT),
+        let carried = |group: Option<&[Rendition]>| {
+            group.is_some_and(|members| {
+                members.iter().any(|member| match member {
+                    Rendition::Inline => true,
+                    Rendition::Playlist(Some(member)) => Some(*member) == identity,
+                    Rendition::Playlist(None) => false,
+                })
+            })
+        };
+        match variant.kind {
+            VariantKind::Single(TrackKind::Unknown) => match (carried(audio), carried(video)) {
+                (true, false) => Ok(TrackKind::Audio),
+                (false, true) => Ok(TrackKind::Video),
+                (false, false) => Ok(TrackKind::Unknown),
+                (true, true) => Err(MULTIPLEXED_VARIANT),
+            },
+            VariantKind::Single(kind) => Ok(kind),
+            VariantKind::Mixed => {
+                let identity = identity.ok_or(MULTIPLEXED_VARIANT)?;
+                let external = |group: Option<&[Rendition]>| {
+                    group.is_some_and(|members| {
+                        members.iter().all(|member| {
+                            matches!(member, Rendition::Playlist(Some(member)) if *member != identity)
+                        })
+                    })
+                };
+                match (external(audio), external(video)) {
+                    (true, false) => Ok(TrackKind::Video),
+                    (false, true) => Ok(TrackKind::Audio),
+                    _ => Err(MULTIPLEXED_VARIANT),
+                }
+            }
         }
     }
 }
@@ -281,7 +316,7 @@ fn master<'a>(
     let mut refs = Vec::new();
     let mut variant = None;
     let mut renditions = Renditions::default();
-    let mut mixed_variants = Vec::new();
+    let mut variants = Vec::new();
     let mut key_resources = BTreeSet::new();
     for (line_number, line) in lines {
         let (tag, value) = tag_value(line);
@@ -300,11 +335,11 @@ fn master<'a>(
                 {
                     return Err(INVALID_PLAYLIST);
                 }
-                variant = Some(variant_kind(&attrs));
+                variant = Some(stream_variant(&attrs));
             }
             "#EXT-X-I-FRAME-STREAM-INF" => {
                 let attrs = attributes(value)?;
-                if matches!(variant_kind(&attrs), VariantKind::Mixed(_)) {
+                if matches!(stream_variant(&attrs).kind, VariantKind::Mixed) {
                     return Err(MULTIPLEXED_VARIANT);
                 }
                 let path = attrs.get("URI").ok_or(INVALID_REFERENCE)?;
@@ -320,21 +355,9 @@ fn master<'a>(
             }
             _ if !line.starts_with('#') => {
                 let variant = variant.take().ok_or("hls-ambiguous-playlist")?;
-                match variant {
-                    VariantKind::Single(kind) => {
-                        push_reference(&mut refs, line, line_number, kind, identify)?;
-                    }
-                    VariantKind::Mixed(groups) => {
-                        let index = push_reference(
-                            &mut refs,
-                            line,
-                            line_number,
-                            TrackKind::Unknown,
-                            identify,
-                        )?;
-                        mixed_variants.push((index, groups));
-                    }
-                }
+                let index =
+                    push_reference(&mut refs, line, line_number, TrackKind::Unknown, identify)?;
+                variants.push((index, variant));
             }
             _ => {}
         }
@@ -349,9 +372,9 @@ fn master<'a>(
     {
         return Err("hls-playlist-reuses-key-uri");
     }
-    for (index, groups) in mixed_variants {
+    for (index, variant) in variants {
         let reference = &mut refs[index];
-        reference.kind = renditions.primary_kind(&groups, reference.identity)?;
+        reference.kind = renditions.primary_kind(&variant, reference.identity)?;
     }
     Ok(Playlist::Master(
         refs,

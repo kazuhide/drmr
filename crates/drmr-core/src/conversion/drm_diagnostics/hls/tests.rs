@@ -155,6 +155,21 @@ fn resolution_and_inline_audio_require_distinct_role_owners_without_codecs() {
 }
 
 #[test]
+fn uri_less_renditions_establish_the_primary_kind_without_codec_hints() {
+    for (media, kind) in [("AUDIO", TrackKind::Audio), ("VIDEO", TrackKind::Video)] {
+        let playlist = format!(
+            "#EXTM3U\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=64000,{media}=\"selected\"\nprimary.m3u8\n\
+             #EXT-X-MEDIA:TYPE={media},GROUP-ID=\"selected\",NAME=\"Main\"\n"
+        );
+        let Playlist::Master(references, _) = parse(playlist.as_bytes()).unwrap() else {
+            panic!("expected a multivariant playlist");
+        };
+        assert_eq!(references[0].kind, kind);
+    }
+}
+
+#[test]
 fn refuses_mixed_codecs_without_a_separate_owner_for_one_role() {
     for (name, group, renditions) in [
         ("no group", "", ""),
